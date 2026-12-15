@@ -1,0 +1,3 @@
+# 배치 파일은 CRLF여야 Windows에서 제대로 실행된다.
+*.bat text eol=crlf
+*.png binary

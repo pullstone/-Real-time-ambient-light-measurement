@@ -1,0 +1,4 @@
+# 테스트와 exe 빌드에 필요한 패키지
+-r requirements.txt
+pytest==9.2.0
+pyinstaller==6.22.3

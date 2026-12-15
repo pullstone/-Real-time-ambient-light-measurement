@@ -1,0 +1,24 @@
+# 가상환경 (setup.bat이 다시 만든다)
+.venv/
+
+# 빌드 결과물 (build.bat이 다시 만든다)
+build/
+dist/
+*.spec
+
+# Python 캐시
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 측정 결과 파일은 저장소에 넣지 않는다
+lux_*.csv
+raw_*.log
+sim_lux_*.csv
+sim_raw_*.log
+
+# 편집기·OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

@@ -1,0 +1,7 @@
+# 실행에 필요한 패키지 (2026-12-14, Python 3.12.10 / Windows 11에서 확인한 버전)
+# PySide6-Essentials는 PySide6의 핵심 모듈(QtCore/QtGui/QtWidgets 등)만 담은 공식 배포본이다.
+# 코드에서는 똑같이 `import PySide6`로 쓰며, 설치 용량과 exe 크기가 훨씬 작다.
+PySide6-Essentials==6.12.1
+pyqtgraph==0.14.0
+pyserial==3.5
+numpy==2.5.5
