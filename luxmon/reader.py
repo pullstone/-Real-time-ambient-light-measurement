@@ -7,6 +7,7 @@ run_reader()는 Qt 없이 동작하는 순수 Python 루프이고, ReaderThread�
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,6 +17,11 @@ from typing import Callable
 from .protocol import Event, FrameAssembler
 
 RETRY_DELAY = 2.0
+
+# 표본 나이와 수신 간격을 재는 단조 시계. 수신 스레드와 화면이 반드시 같은 시계를 써야 한다.
+# time.monotonic()은 Windows의 Python 3.12에서 눈금이 약 16ms로 거칠어, 간격 측정용으로는
+# 같은 단조 시계이면서 더 촘촘한 perf_counter를 쓴다.
+mono_clock = time.perf_counter
 
 
 class LinkState(str, Enum):
@@ -30,8 +36,9 @@ class LinkState(str, Enum):
 class Stamped:
     """PC 수신 시각이 붙은 이벤트."""
 
-    time: datetime
+    time: datetime  # 실제 시각: 파일과 화면 표시용
     event: Event
+    mono: float = 0.0  # 단조 시계 값(초): 표본 나이와 수신 간격 계산용. 수신 스레드가 찍는다
 
 
 class RawTap:
@@ -73,6 +80,7 @@ def run_reader(
     auto_reconnect: bool = True,
     retry_delay: float = RETRY_DELAY,
     now: Callable[[], datetime] = datetime.now,
+    mono: Callable[[], float] = mono_clock,
     raw: RawTap | None = None,
     on_raw_error: Callable[[Exception], None] | None = None,
 ) -> None:
@@ -84,6 +92,9 @@ def run_reader(
     raw가 주어지면 받은 바이트를 해석하기 전에 그대로 내보낸다. 재연결해도
     같은 raw에 이어 쓴다. 내보내기에 실패하면 on_raw_error를 한 번 부르고
     수신은 계속한다.
+
+    실제 시각(now)과 단조 시계(mono)는 바이트를 읽은 직후에 한 번씩 찍는다. 한 번에
+    읽혀 함께 완성된 프레임들은 두 값이 모두 같다.
     """
     assembler = FrameAssembler()
 
@@ -102,7 +113,7 @@ def run_reader(
                     data = source.read()
                     if not data:
                         continue
-                    stamp = now()
+                    stamp, tick = now(), mono()
                     if raw is not None:
                         # 해석 여부와 무관하게, 해석기에 넣기 전의 바이트를 그대로 남긴다.
                         error = raw.write(stamp, data)
@@ -110,7 +121,7 @@ def run_reader(
                             on_raw_error(error)
                     events = assembler.feed(data)
                     if events:
-                        on_events([Stamped(stamp, e) for e in events])
+                        on_events([Stamped(stamp, e, tick) for e in events])
                 message = ""
             except Exception as exc:
                 message = f"연결이 끊김: {exc}"
@@ -144,11 +155,13 @@ if QThread is not None:
         raw_failed = Signal(str)  # 원본 바이트 쓰기 오류 (캡처만 꺼진다)
 
         def __init__(self, source, auto_reconnect: bool = True,
-                     retry_delay: float = RETRY_DELAY, parent=None) -> None:
+                     retry_delay: float = RETRY_DELAY, parent=None,
+                     mono: Callable[[], float] = mono_clock) -> None:
             super().__init__(parent)
             self._source = source
             self._auto_reconnect = auto_reconnect
             self._retry_delay = retry_delay
+            self._mono = mono
             self._stop_event = threading.Event()
             self._raw_tap = RawTap()
 
@@ -169,6 +182,7 @@ if QThread is not None:
                     self._stop_event,
                     auto_reconnect=self._auto_reconnect,
                     retry_delay=self._retry_delay,
+                    mono=self._mono,
                     raw=self._raw_tap,
                     on_raw_error=lambda exc: self.raw_failed.emit(str(exc)),
                 )

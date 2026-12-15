@@ -11,6 +11,8 @@ Value 값 중간에는 NUL(0x00) 문자가 섞여 있다 (예: "00007" + NUL + "
 
 소수점이 쉼표인 값("00007,1")도 숫자로 읽는다. 실제 파일에 쉼표가 나오는지는 확인되지 않았다.
 
+단위는 행마다 확인한다. 곡선·통계에는 LUX 행만 쓰고, 나머지 행은 제외 수로 센다.
+
 GUI에 의존하지 않는 순수 모듈이다.
 """
 
@@ -20,9 +22,12 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
+
+from .validity import is_lux_unit_name
 
 _DATE_RE = re.compile(r"^(\d{4})[/.\-](\d{1,2})[/.\-](\d{1,2})$")
 _TIME_RE = re.compile(r"^(\d{1,2}):(\d{1,2}):(\d{1,2})$")
@@ -85,17 +90,29 @@ class SdLog:
     records: list[SdRecord] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)  # 해석하지 못한 줄에 대한 설명
 
+    @cached_property
+    def lux_records(self) -> list[SdRecord]:
+        """단위가 LUX인 행만. 곡선·통계·비교에는 이것만 쓴다."""
+        return [r for r in self.records if is_lux_unit_name(r.unit)]
+
+    @cached_property
+    def excluded_units(self) -> dict[str, int]:
+        """LUX가 아니어서 제외한 행: {단위 이름: 행의 수}. 단위 칸이 비어 있으면 ""."""
+        return dict(Counter(r.unit for r in self.records if not is_lux_unit_name(r.unit)))
+
     @property
-    def unit(self) -> str:
-        return self.records[0].unit if self.records else ""
+    def excluded_rows(self) -> int:
+        return sum(self.excluded_units.values())
 
     @property
     def start(self) -> datetime | None:
-        return min(r.time for r in self.records) if self.records else None
+        """LUX 행의 첫 시각."""
+        return min((r.time for r in self.lux_records), default=None)
 
     @property
     def end(self) -> datetime | None:
-        return max(r.time for r in self.records) if self.records else None
+        """LUX 행의 마지막 시각."""
+        return max((r.time for r in self.lux_records), default=None)
 
     @property
     def nul_rows(self) -> int:
@@ -109,16 +126,16 @@ class SdLog:
         return dict(sorted(counts.items()))
 
     def arrays(self, nul_as_decimal: bool = False) -> tuple[np.ndarray, np.ndarray]:
-        """시각 순으로 정렬한 (epoch 초 배열, 값 배열).
+        """LUX 행만 시각 순으로 정렬한 (epoch 초 배열, 값 배열).
 
         파일을 불러올 때 한 번만 부르고 결과를 보관해 쓴다.
         """
-        if not self.records:
+        rows = self.lux_records
+        if not rows:
             return np.empty(0), np.empty(0)
-        times = np.fromiter((r.time.timestamp() for r in self.records), dtype=np.float64,
-                            count=len(self.records))
-        values = np.fromiter((r.value_as(nul_as_decimal) for r in self.records), dtype=np.float64,
-                             count=len(self.records))
+        times = np.fromiter((r.time.timestamp() for r in rows), dtype=np.float64, count=len(rows))
+        values = np.fromiter((r.value_as(nul_as_decimal) for r in rows), dtype=np.float64,
+                             count=len(rows))
         order = np.argsort(times, kind="stable")
         return times[order], values[order]
 

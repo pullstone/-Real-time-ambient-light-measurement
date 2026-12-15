@@ -13,8 +13,8 @@ GUI, 시리얼 포트, 시계에 의존하지 않는 순수 모듈이다.
     D8~D1    표시값 8자리 (D8이 최상위)
     D0       종료 0x0D (CR)
 
-단위 코드는 자매 모델 LX-1128SD 매뉴얼 기준이며 LX-1148SD 실물로는
-검증되지 않았다. 모르는 코드는 버리지 않고 "code NN"으로 표시한다.
+단위 코드의 근거: LX-1148SD 매뉴얼 11절 확인, 실물 미검증.
+모르는 코드는 버리지 않고 "code NN"으로 표시한다.
 """
 
 from __future__ import annotations
@@ -146,10 +146,7 @@ def parse_frame(raw: bytes) -> Reading:
     if not _is_digit(dp) or int(dp) > MAX_DECIMALS:
         raise FrameError(f"D9(소수점 자릿수) 오류: {dp!r} ('0'~'3'이어야 함)")
 
-    # 일부 Lutron 기기는 앞자리를 공백으로 채운다. 공백은 0으로 본다.
-    digits_text = value_field.replace(" ", "0")
-    if not _is_digits(digits_text):
-        raise FrameError(f"D8~D1(표시값) 오류: {value_field!r}")
+    digits_text = _value_digits(value_field)
 
     digits = int(digits_text)
     decimals = int(dp)
@@ -265,6 +262,22 @@ class FrameAssembler:
 def hex_dump(raw: bytes) -> str:
     """바이트열을 "02 34 31 ..." 형태의 16진수 문자열로 바꾼다."""
     return " ".join(f"{b:02X}" for b in raw)
+
+
+def _value_digits(field: str) -> str:
+    """D8~D1에서 숫자 부분만 돌려준다. 앞쪽을 채운 공백만 허용하고, 나머지는 FrameError.
+
+    허용: "00000152", "     152". 숫자 0("00000000", "       0")도 유효한 값이다.
+    오류: 전부 공백, 중간 공백("00001 34"), 끝 공백, 숫자가 아닌 문자.
+    빈자리를 0으로 바꿔 읽으면 없는 값이 측정값처럼 기록되므로 그렇게 하지 않는다.
+    """
+    digits = field.lstrip(" ")
+    if not digits:
+        raise FrameError("D8~D1(표시값) 오류: 값이 비어 있음 (전부 공백)")
+    if not _is_digits(digits):
+        why = "숫자 뒤나 사이에 공백이 있음" if _is_digits(digits.replace(" ", "")) else "숫자가 아닌 문자"
+        raise FrameError(f"D8~D1(표시값) 오류: {why} {field!r}")
+    return digits
 
 
 def _is_digit(ch: str) -> bool:

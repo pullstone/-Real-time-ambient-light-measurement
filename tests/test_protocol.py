@@ -376,10 +376,33 @@ def test_parse_rejects_non_ascii():
         parse_frame(bytes(raw))
 
 
-def test_parse_rejects_blank_value_field():
-    raw = b"\x02" + b"411500" + b"   \x00    "[:8] + b"\x0d"
-    with pytest.raises(FrameError):
-        parse_frame(raw)
+def value_frame(field: bytes) -> bytes:
+    assert len(field) == 8
+    return b"\x02" + b"411500" + field + b"\x0d"
+
+
+@pytest.mark.parametrize(
+    "field", [b"        ", b"00001 34", b"1 2 3 4 ", b"  1 2345", b"00015 00", b"0000152 ", b"152     "]
+)
+def test_parse_rejects_blank_inside_after_or_everywhere(field):
+    """전부 공백, 중간 공백, 끝 공백은 오류다. 빈자리를 0으로 읽지 않는다."""
+    with pytest.raises(FrameError, match="D8~D1"):
+        parse_frame(value_frame(field))
+
+
+@pytest.mark.parametrize("field", [b"   \x00    ", b"    -152", b"   15.2 ", b"\t\t\t\t\t152"])
+def test_parse_rejects_other_characters_in_value(field):
+    with pytest.raises(FrameError, match="D8~D1"):
+        parse_frame(value_frame(field))
+
+
+@pytest.mark.parametrize(
+    "field, value, text",
+    [(b"     152", 152, "152"), (b"00000152", 152, "152"), (b"00000000", 0, "0"), (b"       0", 0, "0")],
+)
+def test_leading_blanks_and_zero_are_valid(field, value, text):
+    r = parse_frame(value_frame(field))
+    assert (r.value, r.text) == (value, text)
 
 
 # ------------------------------------------------------------------ 보조 함수

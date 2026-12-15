@@ -7,7 +7,7 @@ import pytest
 
 from luxmon.protocol import BadFrame, FrameAssembler, Noise, Reading
 from luxmon.sources import PortInfo, SimSource, sort_ports
-from luxmon.stats import TimeSeries, window_stats
+from luxmon.stats import TimeSeries, interval_stats, window_stats
 
 # ------------------------------------------------------------------ 시뮬레이터
 
@@ -29,7 +29,10 @@ def test_simulator_frames_parse_cleanly():
     assert asm.bad_frames == 0 and asm.noise_bytes == 0
     assert len([r for r in readings if r.is_main]) >= 10
     assert any(r.is_sub and r.unit == "°C" for r in readings)
-    assert all(r.unit == "LUX" and r.decimals == 1 and r.value >= 0 for r in readings if r.is_main)
+    # v1.2: 실물의 LUX처럼 소수점 없는 정수
+    main = [r for r in readings if r.is_main]
+    assert all(r.unit == "LUX" and r.decimals == 0 and r.value >= 0 for r in main)
+    assert all("." not in r.text for r in main)
 
 
 def test_simulator_noise_mode_produces_bad_frames_and_noise():
@@ -93,3 +96,37 @@ def test_time_series_grows_past_capacity():
     assert (s.count, s.minimum, s.maximum) == (10, 1980, 1998)
     series.clear()
     assert len(series) == 0 and series.stats() is None
+
+
+# ---------------------------------------------------------- v1.2: 수신 간격
+
+
+def test_interval_stats_single_link():
+    s = interval_stats([[10.0, 11.0, 12.5, 13.5]])
+    assert (s.frames, s.count, s.bundles) == (4, 3, 0)
+    assert (s.median, s.minimum, s.maximum) == (1.0, 1.0, 1.5)
+    assert s.per_frame == pytest.approx(3.5 / 3)  # 총 경과 시간 ÷ (프레임 수 − 1)
+
+
+def test_bundled_frames_do_not_enter_the_median():
+    # 2초마다 두 프레임씩 한꺼번에 읽힌 경우
+    s = interval_stats([[0.0, 0.0, 2.0, 2.0, 4.0, 4.0]])
+    assert s.bundles == 3 and s.count == 2
+    assert (s.median, s.minimum, s.maximum) == (2.0, 2.0, 2.0)
+    assert s.per_frame == pytest.approx(4.0 / 5)
+    # 셋이 한꺼번에 읽혀도 묶음 하나다
+    assert interval_stats([[0.0, 1.0, 1.0, 1.0, 2.0]]).bundles == 1
+
+
+def test_gap_across_reconnect_is_not_counted():
+    s = interval_stats([[0.0, 1.0, 2.0], [], [500.0, 501.0], [900.0]])
+    assert (s.frames, s.count) == (6, 3)
+    assert (s.median, s.minimum, s.maximum) == (1.0, 1.0, 1.0)
+    assert s.per_frame == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("segments", [[], [[]], [[5.0]], [[5.0], [9.0]]])
+def test_interval_stats_without_enough_frames(segments):
+    s = interval_stats(segments)
+    assert s.count == 0 and s.bundles == 0
+    assert s.median is s.minimum is s.maximum is s.per_frame is None

@@ -9,6 +9,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QSettings, QStandardPaths
 
+from .validity import BASE_INTERVAL_DEFAULT, clamp_base_interval
+
 ORGANIZATION = "LuxMonitor"
 APPLICATION = "LX1148SD-Monitor"
 
@@ -69,6 +71,15 @@ class AppSettings:
     @auto_reconnect.setter
     def auto_reconnect(self, value: bool) -> None:
         self._s.setValue("serial/auto_reconnect", bool(value))
+
+    # 기준 간격 T(초). 지점 유효 한계(3T)와 갱신 경고(5T)의 기준이다.
+    @property
+    def base_interval(self) -> float:
+        return clamp_base_interval(self._s.value("timing/base_interval", BASE_INTERVAL_DEFAULT))
+
+    @base_interval.setter
+    def base_interval(self, value: float) -> None:
+        self._s.setValue("timing/base_interval", clamp_base_interval(value))
 
     @property
     def save_dir(self) -> str:

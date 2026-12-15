@@ -216,12 +216,16 @@ class SimSource:
             self._queue.append((at + 2 * gap, self.next_temp_frame()))
 
     def next_lux_frame(self) -> bytes:
-        """느린 변동 + 불규칙 변동이 섞인 조도값 프레임."""
+        """느린 변동 + 불규칙 변동이 섞인 조도값 프레임.
+
+        실물의 LUX는 소수점이 없으므로 정수로 만든다. 값의 모양을 흉내 낸 것일 뿐,
+        실물의 분해능이나 출력 주기를 입증하는 자료가 아니다.
+        """
         rng = self._rng
         self._walk = max(-150.0, min(150.0, self._walk + rng.gauss(0, 6)))
         lux = 420 + 180 * math.sin(self._cycle / 25) + self._walk + rng.gauss(0, 2)
         lux = max(0.0, lux)
-        return build_frame("1", "15", int(round(lux * 10)), decimals=1)
+        return build_frame("1", "15", int(round(lux)))
 
     def next_temp_frame(self) -> bytes:
         temp = 23.5 + 0.8 * math.sin(self._cycle / 90) + self._rng.gauss(0, 0.05)

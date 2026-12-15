@@ -56,7 +56,7 @@ def test_cr_separated_file_with_nul_in_value():
     assert [r.value for r in log.records] == [71, 123, 0]
     assert [r.place for r in log.records] == ["1", "2", "3"]
     assert log.records[0].time == datetime(2026, 12, 14, 13, 5, 1)
-    assert log.unit == "LUX"
+    assert len(log.lux_records) == 3 and log.excluded_rows == 0
     assert log.start == datetime(2026, 12, 14, 13, 5, 1)
     assert log.end == datetime(2026, 12, 14, 13, 5, 3)
 
@@ -75,6 +75,7 @@ def test_file_without_header():
     assert len(log.records) == 1
     assert log.records[0].unit == "Ft-cd"
     assert log.skipped == []
+    assert log.lux_records == [] and log.excluded_units == {"Ft-cd": 1}
 
 
 def test_bad_rows_are_skipped_and_reported():
@@ -96,7 +97,7 @@ def test_bad_rows_are_skipped_and_reported():
 def test_empty_file():
     log = parse_sd_bytes(b"")
     assert log.records == []
-    assert log.start is None and log.end is None and log.unit == ""
+    assert log.start is None and log.end is None and log.lux_records == []
 
 
 def test_blank_lines_and_spaces_are_tolerated():
@@ -192,3 +193,30 @@ def test_decimals_needed():
     assert decimals_needed(np.array([7.1, 8.0])) == 1
     assert decimals_needed(np.array([1.23, 4.5])) == 2
     assert decimals_needed(np.array([0.12345])) == 3
+
+
+# ------------------------------------------------------ v1.2: 행마다 단위 확인
+
+
+def test_mixed_units_use_only_lux_rows():
+    data = make_file(
+        [
+            b"1\t2026/12/14\t13:05:01\t000046\tFt-cd",  # 첫 행이 LUX가 아니어도 된다
+            b"2\t2026/12/14\t13:05:03\t000500\tLUX",
+            b"3\t2026/12/14\t13:05:02\t000120\tLux",  # 대소문자는 가리지 않는다
+            b"4\t2026/12/14\t13:05:04\t000047\tFt-cd",
+            b"5\t2026/12/14\t13:05:05\t000048\t",
+        ]
+    )
+    log = parse_sd_bytes(data)
+    assert len(log.records) == 5
+    assert [r.value for r in log.lux_records] == [500, 120]
+    assert log.excluded_rows == 3 and log.excluded_units == {"Ft-cd": 2, "": 1}
+    assert list(log.arrays()[1]) == [120, 500]
+    assert (log.start.second, log.end.second) == (2, 3)  # 구간도 LUX 행 기준
+
+
+def test_file_without_any_lux_row():
+    log = parse_sd_bytes(make_file([b"1\t2026/12/14\t13:05:01\t000046\tFt-cd"]))
+    assert log.lux_records == [] and log.excluded_rows == 1
+    assert log.arrays()[0].size == 0 and log.start is None

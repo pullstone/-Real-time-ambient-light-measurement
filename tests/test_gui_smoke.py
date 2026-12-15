@@ -98,10 +98,17 @@ def test_live_display_graph_record_and_mark(app, window, tmp_path):
     data = rows[1:]
     assert len(data) >= 6
     assert all(0 <= int(r[1]) <= 999 for r in data)
-    assert all(r[3] == "LUX" for r in data)
-    assert all(r[5].startswith("02 34 31 31 35") and r[5].endswith("0D") for r in data)
-    memos = [r[4] for r in data if r[4]]
-    assert " / ".join(memos).split(" / ") == ["3층 복도", "지점 2"]
+    readings = [r for r in data if not r[4]]
+    assert all(r[3] == "LUX" for r in readings)
+    assert all(r[5].startswith("02 34 31 31 35") and r[5].endswith("0D") for r in readings)
+
+    # v1.2: 지점은 메모만 있는 행으로 한 번에 한 행씩 남는다
+    marks = [r for r in data if r[4]]
+    assert [r[4] for r in marks] == ["3층 복도", "지점 2"]
+    assert all(r[2] == r[3] == r[5] == "" for r in marks)
+    points = read_rows(path.with_name(path.stem + "_points.csv"))
+    assert [r[0] for r in points[1:]] == ["3층 복도", "지점 2"]
+    assert all(r[4:] == ["LUX", "정상"] for r in points[1:])
 
     # 진단: 16진수 로그와 카운터
     assert "02 34 31 31 35" in window.log_text()
@@ -125,10 +132,8 @@ def test_space_in_memo_field_types_a_space(app, window):
 
 
 def test_stale_warning_after_disconnecting_source(app, window, monkeypatch):
-    import luxmon.ui.main_window as mw
-
     assert wait_until(app, lambda: len(window._series) >= 2)
-    monkeypatch.setattr(mw, "STALE_SECONDS", 0.3)
+    window._tracker.base_interval = 0.2  # 경고 한계 5T = 1초
     # 프레임이 더 오지 않는 상황을 만든다: 입력원의 read를 빈 값만 돌려주게 바꾼다.
     monkeypatch.setattr(window._thread._source, "read", lambda: time.sleep(0.02) or b"")
     assert wait_until(app, lambda: window.stale_label.isVisible(), timeout=5.0)

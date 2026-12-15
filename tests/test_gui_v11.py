@@ -294,7 +294,7 @@ def test_temperature_on_upper_display_shows_warning_and_is_not_recorded(app, mak
     assert win._recorder is not None and win._recorder.rows == 0  # CSV에도 넣지 않는다
 
     win.add_mark()  # 이때 누른 지점 기록에는 조도값을 붙이지 않는다
-    assert "값 없음" in win.mark_list.item(0).text()
+    assert "값 없음: 조도 모드 아님" in win.mark_list.item(0).text()
 
     source.push(build_frame("1", "02", 743, decimals=1))  # °F도 같다
     assert wait_until(app, lambda: win._n_good == 2)
@@ -307,15 +307,17 @@ def test_temperature_on_upper_display_shows_warning_and_is_not_recorded(app, mak
     assert wait_until(app, lambda: len(win._series) == 1)
     assert win.alert_stack.currentWidget() is not win.mode_label
     assert win.value_label.text() == "345.6"
-    assert win._recorder.rows == 1
+    assert (win._recorder.lux_rows, win._recorder.mark_rows) == (1, 1)
     rows = read_rows(win.record_path)
-    assert [r[2:5] for r in rows[1:]] == [["345.6", "LUX", "지점 1"]]
+    # v1.2: 지점 메모는 다음 조도 행에 붙지 않고, 누른 시각에 따로 한 행으로 남는다
+    assert [r[2:5] for r in rows[1:]] == [["", "", "지점 1"], ["345.6", "LUX", ""]]
 
 
 def test_unknown_unit_code_is_still_displayed_and_recorded(app, make_window):
     win, source = make_window()
     source.push(build_frame("1", "99", 500))
-    assert wait_until(app, lambda: len(win._series) == 1)
+    assert wait_until(app, lambda: win._n_good == 1)
+    assert len(win._series) == 0  # v1.2: LUX가 아니므로 그래프와 통계에는 넣지 않는다
     assert win.unit_label.text() == "code 99" and win.value_label.text() == "500"
     assert win.alert_stack.currentWidget() is not win.mode_label
     assert read_rows(win.record_path)[1][2:4] == ["500", "code 99"]

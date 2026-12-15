@@ -136,3 +136,13 @@ def test_stop_during_retry_wait_returns_promptly():
     t.start()
     stop.set()
     assert done.wait(2.0), "정지 요청 후에도 재연결 대기에서 빠져나오지 못함"
+
+
+def test_monotonic_time_is_stamped_by_the_reader_right_after_read():
+    """mono는 바이트를 읽은 직후에 찍는다. 한 번에 읽힌 프레임들은 같은 값을 갖는다."""
+    stop = threading.Event()
+    ticks = iter([1.0, 2.0, 3.5])
+    source = FakeSource([FRAME_A[:5], FRAME_A[5:], b"", FRAME_B + FRAME_A, None], stop)
+    events, _ = run(source, stop, mono=lambda: next(ticks))
+    # 첫 조각(1.0)이 아니라 프레임이 완성된 읽기(2.0)의 시각이다
+    assert [e.mono for e in events] == [2.0, 3.5, 3.5]

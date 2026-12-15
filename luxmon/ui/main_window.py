@@ -9,8 +9,8 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -37,16 +38,16 @@ from PySide6.QtWidgets import (
 from .. import APP_NAME, __version__
 from ..protocol import EXPECTED_D14, BadFrame, Noise, Reading, hex_dump
 from ..rawlog import RawCapture
-from ..reader import RETRY_DELAY, LinkState, ReaderThread, Stamped
-from ..recorder import CsvRecorder, unique_path
+from ..reader import RETRY_DELAY, LinkState, ReaderThread, Stamped, mono_clock
+from ..recorder import CsvRecorder, PointRecorder, points_path, unique_path, unique_record_path
 from ..sdcard import SdLog, decimals_needed, load_sd_file
 from ..settings import AppSettings
 from ..sources import SerialSource, SimSource, list_ports
-from ..stats import TimeSeries
+from ..stats import TimeSeries, interval_stats
+from ..validity import LUX_UNIT_NAME, Alert, FrameKind, PointResult, SampleTracker
 from .line_test_dialog import LineTestDialog, on_off
 from .settings_dialog import SettingsDialog
 
-STALE_SECONDS = 5.0  # 이 시간 동안 수신이 없으면 경고
 TICK_MS = 250
 PORT_SCAN_MS = 3000
 
@@ -75,6 +76,10 @@ C_CRIT = "#dc3c3d"
 SIM_PORT = "__simulator__"
 
 MODE_WARNING = "조도계가 조도 모드가 아닙니다. FUNCTION 버튼을 3초 눌러 LIgHt로 바꾸세요."
+NOT_LUX_WARNING = "LUX 아님 · 집계 제외"
+LUX_STALE_WARNING = "통신 중 · 조도 갱신 없음"
+POINT_SAVE_FAILED = "지점 파일 저장 실패"
+NOT_SAVED = "미저장"
 NOT_RECORDING_WARNING = "⚠ 수신 중이지만 기록하고 있지 않습니다"
 
 
@@ -105,6 +110,7 @@ class MainWindow(QMainWindow):
         sim_interval: float = 1.0,
         sim_noise: bool = False,
         source_factory=None,
+        clock=mono_clock,
     ) -> None:
         super().__init__()
         self.settings = settings
@@ -114,14 +120,20 @@ class MainWindow(QMainWindow):
         # 테스트용: 실제 포트 대신 쓸 입력원을 만드는 함수. 보통은 None.
         self._source_factory = source_factory
         self._retry_delay = RETRY_DELAY
+        # 단조 시계. 수신 스레드도 같은 것을 쓴다 (테스트에서 바꿔 끼울 수 있다).
+        self._clock = clock
+        # 어떤 값이 유효한 조도인지, 어떤 경고를 보일지는 모두 여기서 판정한다.
+        self._tracker = SampleTracker(settings.base_interval)
+        self._lux_segments: list[list[float]] = [[]]  # 연결별 유효 LUX 수신 시각(단조 시계)
+        self._intervals_changed = False
         # 시뮬레이터가 만든 파일이 실제 측정 파일과 섞이지 않도록 이름 앞에 표시를 붙인다.
         self._file_prefix = "sim_" if simulate else ""
 
         self._raw: RawCapture | None = None
         self._auto_record_pending = False
-        self._wrong_mode = False
         self._last_d14 = EXPECTED_D14
         self._seen_channels: set[str] = set()
+        self._seen_lower_units: set[str] = set()
         self._n_bytes = 0
         self._sd_t0: np.ndarray | None = None  # 정렬된 SD 시각 (보정 전)
         self._sd_t: np.ndarray | None = None  # 시각 보정을 더한 값
@@ -132,12 +144,12 @@ class MainWindow(QMainWindow):
         self._old_threads: list[ReaderThread] = []
         self._closed = False
         self._link_up = False
-        self._link_since: float | None = None
-        self._last_rx: float | None = None
-        self._unit = ""
+        self._unit = ""  # 상단 표시값의 마지막 단위 (바뀌었을 때 알리는 용도)
         self._decimals = 0
         self._series = TimeSeries()
         self._recorder: CsvRecorder | None = None
+        self._points: PointRecorder | None = None
+        self._point_errors = 0
         self._marks: list[tuple[datetime, str, pg.InfiniteLine]] = []
         self._mark_no = 1
         self._sd: SdLog | None = None
@@ -261,7 +273,8 @@ class MainWindow(QMainWindow):
         font.setBold(True)
         self.value_label.setFont(font)
         self.value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
-        self.value_label.setStyleSheet(f"color: {C_INK};")
+        self._value_color = C_AXIS
+        self.value_label.setStyleSheet(f"color: {self._value_color};")
         self.value_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         row.addWidget(self.value_label, 1)
         self.unit_label = QLabel("")
@@ -280,10 +293,10 @@ class MainWindow(QMainWindow):
 
         self.sub_label = QLabel("온도: —")
         self.sub_label.setStyleSheet(f"color: {C_INK2};")
-        self.sub_label.setToolTip("하단 표시값 프레임(D13='2')이 들어오면 여기에 표시합니다.")
+        self.sub_label.setToolTip("하단 표시값 프레임(D13='2') 가운데 단위가 온도인 것만 여기에 표시합니다.")
         layout.addWidget(self.sub_label)
 
-        # 경고 자리: 비어 있음 / 수신 없음 / 조도 모드 아님 가운데 하나만 보인다.
+        # 경고 자리: 한 번에 하나만 보인다. 무엇을 보일지는 validity.SampleTracker.alert()가 정한다.
         self.stale_label = QLabel("⚠ 수신 없음")
         self.stale_label.setWordWrap(True)
         self.stale_label.setStyleSheet(
@@ -296,19 +309,52 @@ class MainWindow(QMainWindow):
             f"background: {C_WARN_BG}; color: {C_INK}; font-weight: bold; "
             "border-radius: 4px; padding: 6px 8px;"
         )
+        self.not_lux_label = QLabel("⚠ " + NOT_LUX_WARNING)
+        self.lux_stale_label = QLabel("⚠ " + LUX_STALE_WARNING)
+        for label in (self.not_lux_label, self.lux_stale_label):
+            label.setWordWrap(True)
+            label.setStyleSheet(self.mode_label.styleSheet())
         self.alert_stack = QStackedWidget()
-        self.alert_stack.addWidget(QWidget())
-        self.alert_stack.addWidget(self.stale_label)
-        self.alert_stack.addWidget(self.mode_label)
+        self._alert_pages = {
+            Alert.NONE: QWidget(),
+            Alert.NO_DATA: self.stale_label,
+            Alert.WRONG_MODE: self.mode_label,
+            Alert.NOT_LUX: self.not_lux_label,
+            Alert.LUX_STALE: self.lux_stale_label,
+        }
+        for page in self._alert_pages.values():
+            self.alert_stack.addWidget(page)
         self.alert_stack.setFixedHeight(56)
         layout.addWidget(self.alert_stack)
         return card
 
-    def _show_alert(self, which: str | None) -> None:
-        """표시 카드의 경고를 바꾼다: None, "stale", "mode"."""
-        index = {None: 0, "stale": 1, "mode": 2}[which]
-        if self.alert_stack.currentIndex() != index:
-            self.alert_stack.setCurrentIndex(index)
+    def _refresh_alert(self) -> Alert:
+        """표시 카드의 경고와 큰 숫자의 색을 지금 상태에 맞춘다."""
+        mono = self._clock()
+        tracker = self._tracker
+        alert = tracker.alert(mono)
+        if alert is Alert.NO_DATA:
+            self.stale_label.setText(
+                f"⚠ 수신 없음 — {int(tracker.idle_seconds(mono))}초 동안 데이터가 없습니다.\n"
+                "조도계 전원 · 케이블 · DTR/RTS 설정을 확인하세요."
+            )
+        elif alert is Alert.LUX_STALE:
+            self.lux_stale_label.setText(
+                f"⚠ {LUX_STALE_WARNING} — {int(tracker.lux_wait_seconds(mono))}초 동안\n"
+                "새 조도값이 없습니다. 흐린 숫자는 지금 값이 아닙니다."
+            )
+        page = self._alert_pages[alert]
+        if self.alert_stack.currentWidget() is not page:
+            self.alert_stack.setCurrentWidget(page)
+
+        # 지금 들어오고 있는 값일 때만 진하게 보인다. 나머지는 흐리게 해서 예전 값이
+        # 현재 값처럼 보이지 않게 한다.
+        live = alert is Alert.NOT_LUX or (alert is Alert.NONE and tracker.sample is not None)
+        color = C_INK if live else C_AXIS
+        if color != self._value_color:
+            self._value_color = color
+            self.value_label.setStyleSheet(f"color: {color};")
+        return alert
 
     def _build_record_box(self) -> QWidget:
         box = QGroupBox("기록 (CSV)")
@@ -345,11 +391,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.memo_edit)
         self.btn_mark = QPushButton("지점 기록 (Space)")
         self.btn_mark.setMinimumHeight(34)
-        self.btn_mark.setToolTip("누른 시각을 메모와 함께 남기고 그래프에 세로선으로 표시합니다.")
+        self.btn_mark.setToolTip("누른 순간의 조도값을 확정해 지점 파일에 한 행으로 남기고, 그래프에 세로선으로 표시합니다.")
         self.btn_mark.clicked.connect(self.add_mark)
         layout.addWidget(self.btn_mark)
         self.mark_list = QListWidget()
         self.mark_list.setMinimumHeight(60)
+        self.mark_list.setWordWrap(True)
         self.mark_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         layout.addWidget(self.mark_list, 1)
         return box
@@ -431,7 +478,7 @@ class MainWindow(QMainWindow):
             ax.setPen(pg.mkPen(C_AXIS))
             ax.setTextPen(pg.mkPen(C_INK2))
             ax.enableAutoSIPrefix(False)
-        item.setLabel("left", "조도")
+        item.setLabel("left", f"조도 ({LUX_UNIT_NAME})")
         vb = item.getViewBox()
         vb.setMouseEnabled(x=False, y=False)
         vb.enableAutoRange(axis=pg.ViewBox.YAxis)
@@ -489,6 +536,22 @@ class MainWindow(QMainWindow):
         header.addWidget(clear)
         layout.addLayout(header)
 
+        interval_row = QHBoxLayout()
+        self.interval_label = QLabel()
+        self.interval_label.setTextFormat(Qt.TextFormat.RichText)
+        self.interval_label.setWordWrap(True)
+        self.interval_label.setToolTip(
+            "유효 LUX 프레임이 PC에 도착한 간격입니다. 재연결을 넘어서는 간격은 넣지 않습니다.\n"
+            "묶음 수신: 한 번에 읽혀 도착 시각이 같은 프레임이 둘 이상이던 횟수. 중앙값·최소·최대에서는 뺍니다.\n"
+            "총 경과 시간 ÷ (프레임 수 − 1): 묶음 수신까지 포함한 평균 주기입니다."
+        )
+        interval_row.addWidget(self.interval_label, 1)
+        self.btn_interval_reset = QPushButton("간격 측정 초기화")
+        self.btn_interval_reset.setToolTip("LOG를 끈 상태와 켠 상태를 따로 잴 때, 상태를 바꾼 뒤 누르세요.")
+        self.btn_interval_reset.clicked.connect(self.reset_intervals)
+        interval_row.addWidget(self.btn_interval_reset)
+        layout.addLayout(interval_row)
+
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(2000)
@@ -499,6 +562,7 @@ class MainWindow(QMainWindow):
         self.log_view.setFont(mono)
         layout.addWidget(self.log_view, 1)
         self._update_counts()
+        self._update_intervals()
         return box
 
     def _restore(self) -> None:
@@ -545,6 +609,25 @@ class MainWindow(QMainWindow):
             f" &nbsp;·&nbsp; 파싱 실패 <b style='color:{bad_color}'>{self._n_bad:,}</b>"
             f" &nbsp;·&nbsp; 잡음 <b>{self._n_noise:,}</b>바이트"
         )
+
+    def _update_intervals(self) -> None:
+        self._intervals_changed = False
+        st = interval_stats(self._lux_segments)
+
+        def sec(value: float | None) -> str:
+            return "—" if value is None else f"{value:.3f}초"
+
+        self.interval_label.setText(
+            f"LUX 수신 간격: 중앙값 <b>{sec(st.median)}</b> · 최소 {sec(st.minimum)} · 최대 {sec(st.maximum)}"
+            f" · 간격 {st.count:,}개<br>"
+            f"묶음 수신 {st.bundles:,}회 · 총 경과 시간 ÷ (프레임 수 − 1) {sec(st.per_frame)}"
+        )
+
+    def reset_intervals(self) -> None:
+        """수신 간격 측정을 지금부터 새로 시작한다."""
+        self._lux_segments = [[]]
+        self._update_intervals()
+        self.log("LUX 수신 간격 측정을 초기화했습니다.")
 
     # ==================================================================== 연결
 
@@ -623,14 +706,15 @@ class MainWindow(QMainWindow):
             auto_reconnect=self.settings.auto_reconnect,
             retry_delay=self._retry_delay,
             parent=self,
+            mono=self._clock,
         )
         thread.events_ready.connect(self._on_events)
         thread.state_changed.connect(self._on_state)
         thread.raw_failed.connect(self._on_raw_failed)
         self._thread = thread
-        self._wrong_mode = False
         self._last_d14 = EXPECTED_D14
         self._seen_channels.clear()
+        self._seen_lower_units.clear()
         self._auto_record_pending = True
         self.btn_connect.setText("해제")
         self.port_combo.setEnabled(False)
@@ -650,11 +734,19 @@ class MainWindow(QMainWindow):
             # 포트 열기가 오래 걸리는 경우. 스레드가 끝날 때까지 객체를 잡아 둔다.
             self._old_threads.append(thread)
             self.log("수신 스레드가 아직 끝나지 않았습니다. 잠시 후 정리됩니다.", "warn")
+        self._drain_reader_events()
         thread.set_raw_sink(None)
         self._stop_raw_capture()
         self._set_disconnected_ui("연결 안 됨")
         self.log("연결을 해제했습니다.")
         self._stop_auto_record()
+
+    def _drain_reader_events(self) -> None:
+        """수신 스레드가 이미 보냈지만 아직 처리하지 않은 프레임을 마저 처리한다.
+
+        기록을 닫기 전에 불러야 마지막 수신분이 원본 바이트 로그에만 있고 CSV에는 없는 일이 없다.
+        """
+        QCoreApplication.sendPostedEvents(self, QEvent.Type.MetaCall.value)
 
     def _stop_auto_record(self) -> None:
         """자동 기록이 켜져 있으면, 연결이 끝날 때 기록도 정지한다."""
@@ -663,16 +755,14 @@ class MainWindow(QMainWindow):
 
     def _set_disconnected_ui(self, status: str, color: str = C_INK2) -> None:
         self._link_up = False
-        self._link_since = None
-        self._wrong_mode = False
+        self._tracker.on_link_lost()
         self._auto_record_pending = False
         self.btn_connect.setText("연결")
         if not self._simulate:
             self.port_combo.setEnabled(True)
             self.btn_refresh.setEnabled(True)
-        self._show_alert(None)
+        self._refresh_alert()
         self.record_warn.hide()
-        self.value_label.setStyleSheet(f"color: {C_AXIS};")
         self._set_status(color, status)
 
     def _connected_detail(self) -> str:
@@ -748,8 +838,9 @@ class MainWindow(QMainWindow):
             self._set_status(C_INK2, f"연결 중… ({name})")
         elif state == LinkState.CONNECTED.value:
             self._link_up = True
-            self._link_since = time.monotonic()
-            self._last_rx = None
+            self._tracker.on_connected(self._clock())
+            self._lux_segments.append([])  # 재연결을 넘어서는 간격은 재지 않는다
+            self._refresh_alert()
             detail = self._connected_detail()
             self._set_status(C_GOOD, f"연결됨: {detail}")
             self.log(f"연결됨: {detail}")
@@ -761,9 +852,8 @@ class MainWindow(QMainWindow):
                     self.start_record(auto=True)
         elif state == LinkState.RETRYING.value:
             self._link_up = False
-            self._wrong_mode = False
-            self._show_alert(None)
-            self.value_label.setStyleSheet(f"color: {C_AXIS};")
+            self._tracker.on_link_lost()
+            self._refresh_alert()
             self._set_status(C_WARN, f"재연결 시도 중… ({name}) {message}")
             self.log(f"{message} — {self._retry_delay:g}초 뒤 다시 시도합니다.", "warn")
         elif state == LinkState.FAILED.value:
@@ -784,7 +874,7 @@ class MainWindow(QMainWindow):
             self._n_bytes += len(event.raw)
             if isinstance(event, Reading):
                 self._n_good += 1
-                new_points |= self._handle_reading(stamped.time, event)
+                new_points |= self._handle_reading(stamped, event)
             elif isinstance(event, BadFrame):
                 self._n_bad += 1
                 self.log(f"파싱 실패: {event.reason}  |  {hex_dump(event.raw)}", "error")
@@ -793,32 +883,38 @@ class MainWindow(QMainWindow):
                 shown = hex_dump(event.raw[:32]) + (" …" if len(event.raw) > 32 else "")
                 self.log(f"잡음 {len(event.raw)}바이트 버림  |  {shown}", "warn")
         self._update_counts()
+        self._refresh_alert()
         if new_points:
             self._refresh_curve()
 
-    def _handle_reading(self, when: datetime, r: Reading) -> bool:
+    def _handle_reading(self, stamped: Stamped, r: Reading) -> bool:
         """정상 프레임 하나를 화면과 기록에 반영한다. 그래프에 점이 늘었으면 True."""
-        self._last_rx = time.monotonic()
+        when = stamped.time
+        previous = self._tracker.upper_kind
+        kind = self._tracker.on_reading(r, stamped.mono, when)
         if self.raw_check.isChecked():
-            kind = "조도" if r.is_main else ("온도" if r.is_sub else f"D13={r.channel}")
-            self.log(f"{hex_dump(r.raw)}  →  {kind} {r.text} {r.unit}", "frame")
+            name = {
+                FrameKind.LOWER_TEMP: "온도",
+                FrameKind.LOWER_OTHER: "하단",
+                FrameKind.OTHER_CHANNEL: f"D13={r.channel}",
+            }.get(kind, "조도" if kind is FrameKind.LUX else "상단")
+            self.log(f"{hex_dump(r.raw)}  →  {name} {r.text} {r.unit}", "frame")
+        self._check_d14(r)
 
-        # D14가 문서('4')와 달라도 해석은 계속한다. 값이 바뀔 때만 한 번 알린다.
-        if r.d14 != self._last_d14:
-            if r.d14 != EXPECTED_D14:
-                self.log(
-                    f"D14가 문서와 다릅니다: {r.d14!r} (0x{ord(r.d14):02X}, 문서상 '4'). "
-                    "나머지 자리가 올바르므로 해석은 계속합니다. 이 값이 바뀌기 전에는 다시 알리지 않습니다.",
-                    "warn",
-                )
-            else:
-                self.log("D14가 문서와 같은 '4'로 돌아왔습니다.")
-            self._last_d14 = r.d14
-
-        if r.is_sub:
+        if kind is FrameKind.LOWER_TEMP:
             self.sub_label.setText(f"온도: {r.text} {r.unit}   ({when:%H:%M:%S})")
             return False
-        if not r.is_main:
+        if kind is FrameKind.LOWER_OTHER:
+            if r.unit_code not in self._seen_lower_units:
+                self._seen_lower_units.add(r.unit_code)
+                self.log(
+                    f"하단 표시값의 단위가 온도가 아닙니다: 단위 코드 {r.unit_code} ({r.unit}), 값 {r.text}. "
+                    "온도 줄에 표시하지 않습니다 (같은 단위 코드는 다시 알리지 않음).  |  "
+                    f"{hex_dump(r.raw)}",
+                    "warn",
+                )
+            return False
+        if kind is FrameKind.OTHER_CHANNEL:
             # 상단('1')도 하단('2')도 아닌 프레임: 화면에는 쓰지 않는다. 처음 한 번만 알린다.
             if r.channel not in self._seen_channels:
                 self._seen_channels.add(r.channel)
@@ -830,55 +926,70 @@ class MainWindow(QMainWindow):
                 )
             return False
 
-        if r.is_temperature_unit:
+        self.last_label.setText(f"마지막 수신: {when:%H:%M:%S}")
+        if kind is FrameKind.UPPER_TEMP:
             # 상단 표시값에 온도 단위가 실려 왔다: 조도계가 조도 모드가 아니다.
             # 이 값은 조도 그래프·통계·CSV에 넣지 않고 온도 줄에만 보인다.
-            if not self._wrong_mode:
-                self._wrong_mode = True
+            if previous is not FrameKind.UPPER_TEMP:
                 self.log(
                     f"상단 표시값의 단위가 온도({r.unit})입니다. {MODE_WARNING} "
                     "이 값은 그래프·통계·CSV에 넣지 않습니다.",
                     "warn",
                 )
-            self._show_alert("mode")
             # 앞서 받은 조도값이 지금 값처럼 보이지 않도록 큰 숫자는 비운다.
             self.value_label.setText("—")
-            self.value_label.setStyleSheet(f"color: {C_AXIS};")
             self.unit_label.setText("")
             self.sub_label.setText(f"온도: {r.text} {r.unit}   ({when:%H:%M:%S}, 상단 표시값)")
-            self.last_label.setText(f"마지막 수신: {when:%H:%M:%S}")
             return False
-        if self._wrong_mode:
-            self._wrong_mode = False
-            self._show_alert(None)
-            self.log("조도 값이 다시 들어옵니다 (조도 모드).")
+        if previous is FrameKind.UPPER_TEMP:
+            self.log("상단 표시값이 온도에서 벗어났습니다" + (" (조도 모드)." if kind is FrameKind.LUX else "."))
 
         if r.unit != self._unit:
             if self._unit:
                 self.log(f"단위가 바뀌었습니다: {self._unit} → {r.unit}", "warn")
-            if not r.unit_known:
+            if kind is FrameKind.UPPER_OTHER:
+                known = "" if r.unit_known else f"모르는 단위 코드 {r.unit_code}입니다. "
                 self.log(
-                    f"모르는 단위 코드 {r.unit_code} — '{r.unit}'(으)로 표시합니다. "
-                    "README의 '미검증 항목'을 참고하세요.",
+                    f"{NOT_LUX_WARNING}: {known}'{r.unit}' 값은 화면과 연속 CSV에 원래 단위로 남기고, "
+                    "그래프·통계·지점에는 쓰지 않습니다.",
                     "warn",
                 )
+                self.not_lux_label.setText(
+                    f"⚠ {NOT_LUX_WARNING} ({r.unit})\n그래프·통계·지점에는 LUX 값만 씁니다."
+                )
             self._unit = r.unit
-            self.plot.getPlotItem().setLabel("left", f"조도 ({r.unit})")
-            self._check_sd_unit()
-        self._decimals = r.decimals
 
+        # 상단 값(LUX와 타 단위)은 원래 단위 그대로 보여 주고 연속 CSV에 남긴다.
         self.value_label.setText(with_commas(r.text))
-        self.value_label.setStyleSheet(f"color: {C_INK};")
         self.unit_label.setText(r.unit)
-        self.last_label.setText(f"마지막 수신: {when:%H:%M:%S}")
-        self._series.append(when.timestamp(), r.value)
-
         if self._recorder is not None:
             try:
                 self._recorder.write_reading(when, r.text, r.unit, hex_dump(r.raw))
             except OSError as exc:
                 self._stop_record_on_error(exc)
+        if kind is not FrameKind.LUX:
+            return False
+
+        # 여기부터는 유효 LUX만: 그래프, 통계, 수신 간격.
+        self._decimals = r.decimals
+        self._series.append(when.timestamp(), r.value)
+        self._lux_segments[-1].append(stamped.mono)
+        self._intervals_changed = True
         return True
+
+    def _check_d14(self, r: Reading) -> None:
+        """D14가 문서('4')와 달라도 해석은 계속한다. 값이 바뀔 때만 한 번 알린다."""
+        if r.d14 == self._last_d14:
+            return
+        if r.d14 != EXPECTED_D14:
+            self.log(
+                f"D14가 문서와 다릅니다: {r.d14!r} (0x{ord(r.d14):02X}, 문서상 '4'). "
+                "나머지 자리가 올바르므로 해석은 계속합니다. 이 값이 바뀌기 전에는 다시 알리지 않습니다.",
+                "warn",
+            )
+        else:
+            self.log("D14가 문서와 같은 '4'로 돌아왔습니다.")
+        self._last_d14 = r.d14
 
     def _refresh_curve(self) -> None:
         self._curve.setData(self._series.times.copy(), self._series.values.copy())
@@ -886,24 +997,13 @@ class MainWindow(QMainWindow):
     # ================================================================ 주기 갱신
 
     def _on_tick(self) -> None:
-        now_mono = time.monotonic()
         now = time.time()
 
-        # 5초 이상 수신이 없으면 경고. 수신 중인데 조도 모드가 아니면 그 경고를 보인다.
-        receiving = False
-        if self._link_up and self._link_since is not None:
-            reference = self._last_rx if self._last_rx is not None else self._link_since
-            idle = now_mono - reference
-            if idle >= STALE_SECONDS:
-                self.stale_label.setText(
-                    f"⚠ 수신 없음 — {int(idle)}초 동안 데이터가 없습니다.\n"
-                    "조도계 전원 · 케이블 · DTR/RTS 설정을 확인하세요."
-                )
-                self._show_alert("stale")
-                self.value_label.setStyleSheet(f"color: {C_AXIS};")
-            else:
-                self._show_alert("mode" if self._wrong_mode else None)
-                receiving = self._last_rx is not None
+        # 경고와 숫자 색. 판정 규칙은 validity 모듈에 있다.
+        alert = self._refresh_alert()
+        receiving = self._tracker.last_frame_mono is not None and alert is not Alert.NO_DATA
+        if self._intervals_changed:
+            self._update_intervals()
 
         # 값이 들어오는데 기록하고 있지 않으면 기록 상자에 알린다.
         self.record_warn.setVisible(receiving and self._recorder is None)
@@ -921,15 +1021,10 @@ class MainWindow(QMainWindow):
 
         # 기록 상태
         if self._recorder is not None:
-            try:
-                self._recorder.flush_stale_marks(datetime.now())
-            except OSError as exc:
-                self._stop_record_on_error(exc)
-            else:
-                self.record_info.setText(
-                    f"<b style='color:{C_CRIT}'>●</b> 기록 중 — {self._recorder.rows:,}행<br>"
-                    f"{html.escape(self._recorder.path.name)}"
-                )
+            self.record_info.setText(
+                f"<b style='color:{C_CRIT}'>●</b> 기록 중 — {self._record_counts(self._recorder)}<br>"
+                f"{html.escape(self._recorder.path.name)}"
+            )
 
         # 끝난 예전 스레드 정리
         self._old_threads = [t for t in self._old_threads if t.isRunning()]
@@ -973,11 +1068,10 @@ class MainWindow(QMainWindow):
             self.stats_label.setText(f"<span style='color:{C_INK2}'>최소 — · 최대 — · 평균 —</span>")
             return
         d = self._decimals
-        unit = html.escape(self._unit)
         self.stats_label.setText(
             f"최소 <b>{fmt_num(stats.minimum, d)}</b> &nbsp;·&nbsp; "
             f"최대 <b>{fmt_num(stats.maximum, d)}</b> &nbsp;·&nbsp; "
-            f"평균 <b>{fmt_num(stats.mean, d + 1)}</b> {unit} "
+            f"평균 <b>{fmt_num(stats.mean, d + 1)}</b> {LUX_UNIT_NAME} "
             f"<span style='color:{C_INK2}'>({stats.count:,}개)</span>"
         )
 
@@ -997,7 +1091,7 @@ class MainWindow(QMainWindow):
         self._hover_line.setPos(t)
         self._hover_line.show()
         self._hover_dot.setData([t], [v])
-        text = f"{datetime.fromtimestamp(t):%Y-%m-%d %H:%M:%S}   실시간 {fmt_num(v, self._decimals)} {self._unit}"
+        text = f"{datetime.fromtimestamp(t):%Y-%m-%d %H:%M:%S}   실시간 {fmt_num(v, self._decimals)} {LUX_UNIT_NAME}"
         sd = self._sd_arrays()
         if sd is not None:
             st, sv = sd
@@ -1005,7 +1099,7 @@ class MainWindow(QMainWindow):
             if j > 0 and abs(st[j - 1] - t) <= abs(st[j] - t):
                 j -= 1
             if abs(st[j] - t) <= 5:
-                text += f"   ·   SD 카드 {fmt_num(float(sv[j]), self._sd_decimals)} {self._sd.unit}"
+                text += f"   ·   SD 카드 {fmt_num(float(sv[j]), self._sd_decimals)} {LUX_UNIT_NAME}"
         self.hover_label.setText(text)
 
     # ====================================================================== 기록
@@ -1031,7 +1125,7 @@ class MainWindow(QMainWindow):
         now = datetime.now()
         try:
             recorder = CsvRecorder(
-                unique_path(self.settings.save_dir, now, prefix=self._file_prefix)
+                unique_record_path(self.settings.save_dir, now, prefix=self._file_prefix)
             )
             recorder.open()
         except OSError as exc:
@@ -1044,25 +1138,54 @@ class MainWindow(QMainWindow):
                 )
             return
         self._recorder = recorder
+        self._point_errors = 0
+        self._points = PointRecorder(points_path(recorder.path))
+        try:
+            self._points.open()
+        except OSError as exc:
+            # 연속 기록은 계속한다. 지점을 누를 때 파일 만들기를 다시 시도한다.
+            self.log(f"{POINT_SAVE_FAILED}: 지점 파일을 만들 수 없습니다 (연속 기록은 계속합니다): {exc}", "error")
         self.btn_record.setText("■ 기록 정지")
         self.record_warn.hide()
         self.log(f"기록 시작{' (연결되어 자동으로)' if auto else ''}: {recorder.path}")
+        if self._points.is_open:
+            self.log(f"지점 파일: {self._points.path}")
+
+    def _record_counts(self, recorder: CsvRecorder) -> str:
+        """"조도 N건 · 지점 M건". LUX가 아닌 값이 섞였거나 지점 저장에 실패했으면 그것도 알린다."""
+        text = f"조도 {recorder.lux_rows:,}건 · 지점 {recorder.mark_rows:,}건"
+        if recorder.other_rows:
+            text += f" · 타 단위 {recorder.other_rows:,}건"
+        if self._point_errors:
+            text += f" · {POINT_SAVE_FAILED} {self._point_errors:,}건"
+        return text
+
+    def _close_points(self) -> None:
+        points, self._points = self._points, None
+        if points is not None:
+            try:
+                points.close()
+            except OSError as exc:
+                self.log(f"지점 파일을 닫는 중 오류: {exc}", "error")
 
     def stop_record(self) -> None:
         recorder = self._recorder
         if recorder is None:
             return
         self._recorder = None
+        self._close_points()
         try:
             recorder.close()
         except OSError as exc:
             self.log(f"기록 파일을 닫는 중 오류: {exc}", "error")
         self.btn_record.setText("● 기록 시작")
-        self.record_info.setText(f"기록 정지 — {recorder.rows:,}행 저장<br>{html.escape(recorder.path.name)}")
-        self.log(f"기록 정지: {recorder.rows:,}행 → {recorder.path}")
+        counts = self._record_counts(recorder)
+        self.record_info.setText(f"기록 정지 — {counts}<br>{html.escape(recorder.path.name)}")
+        self.log(f"기록 정지: {counts} → {recorder.path}")
 
     def _stop_record_on_error(self, exc: Exception) -> None:
         recorder, self._recorder = self._recorder, None
+        self._close_points()
         self.btn_record.setText("● 기록 시작")
         self.record_info.setText(f"<b style='color:{C_CRIT}'>✗ 기록 오류로 정지</b>")
         self.log(f"CSV 쓰기 오류로 기록을 정지했습니다: {exc}", "error")
@@ -1076,6 +1199,10 @@ class MainWindow(QMainWindow):
     def record_path(self) -> Path | None:
         return self._recorder.path if self._recorder is not None else None
 
+    @property
+    def points_file_path(self) -> Path | None:
+        return self._points.path if self._points is not None else None
+
     def _open_save_folder(self) -> None:
         folder = Path(self.settings.save_dir)
         try:
@@ -1088,8 +1215,9 @@ class MainWindow(QMainWindow):
     # ================================================================= 지점 표시
 
     def add_mark(self) -> None:
-        """지금 시각에 지점 메모를 남기고 그래프에 세로선을 그린다."""
+        """누른 순간의 유효 LUX를 확정해 지점으로 남긴다. 이후에 들어온 값으로 바뀌지 않는다."""
         now = datetime.now()
+        result = self._tracker.point(self._clock())
         memo = self.memo_edit.text().strip() or f"지점 {self._mark_no}"
         self._mark_no += 1
 
@@ -1110,18 +1238,42 @@ class MainWindow(QMainWindow):
         self.plot.addItem(line, ignoreBounds=True)
         self._marks.append((now, memo, line))
 
-        has_value = bool(self._unit) and self._link_up and not self._wrong_mode
-        value = f"{self.value_label.text()} {self._unit}" if has_value else "값 없음"
-        self.mark_list.insertItem(0, f"{now:%H:%M:%S}   {memo}   ({value})")
-
-        if self._recorder is not None:
-            self._recorder.add_mark(now, memo)
-            self.log(f"지점 기록: {memo}")
+        if result.sample is not None:
+            shown = f"{with_commas(result.sample.text)} {result.sample.unit}"
         else:
-            self.log(f"지점 기록: {memo} — 기록 중이 아니어서 CSV에는 저장되지 않습니다.", "warn")
+            shown = result.status
+        note = self._save_point(memo, now, result)
+        text = f"{now:%H:%M:%S}   {memo}   {shown}" + (f"   — {note}" if note else "")
+        entry = QListWidgetItem(text)
+        entry.setToolTip(text)
+        if note or not result.ok:
+            entry.setForeground(QColor(C_CRIT if note == POINT_SAVE_FAILED else C_WARN))
+        self.mark_list.insertItem(0, entry)
+        self.log(f"지점 기록: {memo} — {shown}" + (f" ({note})" if note else ""),
+                 "warn" if note or not result.ok else "info")
 
         self.memo_edit.clear()
         self.plot.setFocus()
+
+    def _save_point(self, memo: str, now: datetime, result: PointResult) -> str:
+        """지점 하나를 두 파일에 한 행씩 쓴다. 저장하지 못했으면 목록에 붙일 말을 돌려준다."""
+        if self._recorder is None or self._points is None:
+            return NOT_SAVED
+        note = ""
+        try:
+            if not self._points.is_open:
+                self._points.open()
+                self.log(f"지점 파일: {self._points.path}")
+            self._points.write_point(memo, now, result)
+        except OSError as exc:
+            note = POINT_SAVE_FAILED
+            self._point_errors += 1
+            self.log(f"{POINT_SAVE_FAILED} (연속 기록은 계속합니다): {memo} — {exc}", "error")
+        try:
+            self._recorder.write_mark(now, memo)
+        except OSError as exc:
+            self._stop_record_on_error(exc)
+        return note
 
     @property
     def marks(self) -> list[tuple[datetime, str]]:
@@ -1161,6 +1313,25 @@ class MainWindow(QMainWindow):
             )
             return False
 
+        if sd.excluded_rows:
+            self.log(
+                f"SD 파일에서 LUX가 아닌 {sd.excluded_rows:,}행을 제외했습니다 ({self._excluded_units(sd)}). "
+                "곡선·통계·마우스 표시에는 LUX 행만 씁니다.",
+                "warn",
+            )
+        if not sd.lux_records:
+            self.log(f"SD 파일에 LUX 행이 하나도 없습니다: {path.name}", "error")
+            if self._sd is None:
+                self.sd_info.setText(
+                    f"{path.name} — LUX 행이 하나도 없음 (제외 {sd.excluded_rows:,}행: {self._excluded_units(sd)})"
+                )
+            QMessageBox.warning(
+                self, "SD 파일",
+                f"LUX 행이 하나도 없어 그래프에 겹칠 수 없습니다.\n"
+                f"제외 {sd.excluded_rows:,}행: {self._excluded_units(sd)}",
+            )
+            return False
+
         self._sd = sd
         self._sd_name = path.name
         self.btn_sd_clear.setEnabled(True)
@@ -1170,11 +1341,10 @@ class MainWindow(QMainWindow):
         self._show_legend(True)
         self._update_sd_info()
         self.log(
-            f"SD 파일 불러옴: {path.name} — {len(sd.records):,}행, "
-            f"{sd.start:%Y-%m-%d %H:%M:%S} ~ {sd.end:%Y-%m-%d %H:%M:%S}, 단위 {sd.unit or '없음'}"
+            f"SD 파일 불러옴: {path.name} — LUX {len(sd.lux_records):,}행, "
+            f"{sd.start:%Y-%m-%d %H:%M:%S} ~ {sd.end:%Y-%m-%d %H:%M:%S}"
         )
         self._log_sd_raw_values(sd)
-        self._check_sd_unit()
 
         # 실시간 기록과 시간이 겹치면 전체 구간, 아니면 파일 구간을 보여 준다.
         t0, t1 = self._sd_bounds()
@@ -1187,6 +1357,10 @@ class MainWindow(QMainWindow):
                 "시계 차이는 '시각 보정'으로 맞출 수 있습니다."
             )
         return True
+
+    @staticmethod
+    def _excluded_units(sd: SdLog) -> str:
+        return ", ".join(f"{unit or '단위 없음'} {n:,}행" for unit, n in sd.excluded_units.items())
 
     def _log_sd_raw_values(self, sd: SdLog) -> None:
         """Value 열이 실제로 어떻게 들어 있는지 눈으로 대조할 수 있게 로그에 남긴다."""
@@ -1215,16 +1389,17 @@ class MainWindow(QMainWindow):
         values = self._sd_v
         d = self._sd_decimals
         self.sd_info.setText(
-            f"{self._sd_name} — {len(sd.records):,}행"
+            f"{self._sd_name} — LUX {len(sd.lux_records):,}행"
+            + (f"\nLUX 아님 제외 {sd.excluded_rows:,}행 ({self._excluded_units(sd)})" if sd.excluded_rows else "")
             + (f" (건너뜀 {len(sd.skipped)}행)" if sd.skipped else "")
             + f"\n{sd.start:%Y-%m-%d %H:%M:%S} ~ {sd.end:%H:%M:%S}"
             f"\n최소 {fmt_num(float(values.min()), d)} · 최대 {fmt_num(float(values.max()), d)}"
-            f" · 평균 {fmt_num(float(values.mean()), d + 1)} {sd.unit}"
+            f" · 평균 {fmt_num(float(values.mean()), d + 1)} {LUX_UNIT_NAME}"
         )
 
     def _rebuild_sd_arrays(self) -> None:
         """SD 기록을 정렬된 numpy 배열로 한 번 만들어 둔다 (불러올 때, 해석 방식을 바꿀 때만)."""
-        if self._sd is None or not self._sd.records:
+        if self._sd is None or not self._sd.lux_records:
             self._sd_t0 = self._sd_t = self._sd_v = None
             self._sd_decimals = 0
             return
@@ -1294,16 +1469,6 @@ class MainWindow(QMainWindow):
             self._legend.addItem(self._sd_curve, "SD 카드 기록")
         self._legend.setVisible(show)
 
-    def _check_sd_unit(self) -> None:
-        if self._sd is None or not self._unit or not self._sd.unit:
-            return
-        if self._sd.unit.strip().lower() != self._unit.strip().lower():
-            self.log(
-                f"단위가 다릅니다: 실시간 {self._unit} / SD 카드 {self._sd.unit}. "
-                "같은 축에 그려지므로 비교에 주의하세요.",
-                "warn",
-            )
-
     # ====================================================================== 설정
 
     def _open_settings(self) -> None:
@@ -1317,8 +1482,12 @@ class MainWindow(QMainWindow):
         accepted = bool(dialog.exec())
         if accepted:
             self._update_folder_label()
+            self._tracker.base_interval = self.settings.base_interval  # 바로 적용한다
+            self._refresh_alert()
             self.log(
-                f"설정 저장: DTR {on_off(self.settings.dtr)}, RTS {on_off(self.settings.rts)}, "
+                f"설정 저장: 기준 간격 {self.settings.base_interval:g}초 "
+                f"(지점 유효 한계 {self._tracker.point_limit:g}초, 경고 {self._tracker.stale_limit:g}초), "
+                f" DTR {on_off(self.settings.dtr)}, RTS {on_off(self.settings.rts)}, "
                 f"자동 재연결 {on_off(self.settings.auto_reconnect)}, "
                 f"자동 기록 {on_off(self.settings.auto_record)}, 저장 폴더 {self.settings.save_dir}"
             )
@@ -1390,13 +1559,14 @@ class MainWindow(QMainWindow):
         self._closed = True  # 이후에는 새 수신 스레드를 만들지 않는다
         self._tick_timer.stop()
         self._port_timer.stop()
-        if self._recorder is not None:
-            self.stop_record()
         thread, self._thread = self._thread, None
         if thread is not None:
             thread.request_stop()
             thread.wait(3000)
+            self._drain_reader_events()
             thread.set_raw_sink(None)
+        if self._recorder is not None:
+            self.stop_record()
         self._stop_raw_capture()
         for old in self._old_threads:
             old.wait(1000)

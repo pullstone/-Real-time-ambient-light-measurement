@@ -5,7 +5,15 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from luxmon.recorder import HEADER, CsvRecorder, unique_path
+from luxmon.recorder import (
+    HEADER,
+    CsvRecorder,
+    PointRecorder,
+    points_path,
+    unique_path,
+    unique_record_path,
+)
+from luxmon.validity import LuxSample, PointResult
 
 T0 = datetime(2026, 12, 14, 13, 5, 0)
 
@@ -48,18 +56,17 @@ def test_millisecond_column(tmp_path, microsecond, expected):
     assert 0 <= int(row[1]) <= 999
 
 
-def test_memo_only_row_has_millisecond_column(tmp_path):
-    rec = CsvRecorder(tmp_path / "a.csv", memo_wait=2.0)
+def test_mark_row_is_written_immediately_with_its_own_time(tmp_path):
+    """지점을 누른 시각에 메모만 있는 행을 바로 쓴다. 조도 행을 기다리지 않는다."""
+    rec = CsvRecorder(tmp_path / "a.csv")
     rec.open()
-    rec.add_mark(T0.replace(microsecond=250_000), "수신 없는 지점")
-    rec.add_mark(T0.replace(microsecond=7_000), "닫을 때 남은 지점")
-    assert rec.flush_stale_marks(T0 + timedelta(seconds=5)) == 2
-    rec.add_mark(T0.replace(microsecond=42_000), "마지막")
+    rec.write_mark(T0.replace(microsecond=250_000), "수신 없는 지점")
+    assert read_rows(rec.path)[1:] == [["2026-12-14 13:05:00", "250", "", "", "수신 없는 지점", ""]]
+    rec.write_mark(T0.replace(microsecond=7_000), "둘째")
     rec.close()
     rows = read_rows(rec.path)
-    assert rows[1] == ["2026-12-14 13:05:00", "250", "", "", "수신 없는 지점", ""]
-    assert rows[2] == ["2026-12-14 13:05:00", "7", "", "", "닫을 때 남은 지점", ""]
-    assert rows[3] == ["2026-12-14 13:05:00", "42", "", "", "마지막", ""]
+    assert len(rows) == 3  # 닫을 때 행이 더 생기지 않는다
+    assert rows[2] == ["2026-12-14 13:05:00", "7", "", "", "둘째", ""]
     assert all(len(r) == len(HEADER) for r in rows)
 
 
@@ -76,61 +83,49 @@ def test_rows_are_on_disk_before_close(tmp_path):
     rec.close()
 
 
-def test_mark_is_attached_to_next_reading(tmp_path):
+def test_mark_never_touches_the_next_reading(tmp_path):
     rec = CsvRecorder(tmp_path / "a.csv")
     rec.open()
     rec.write_reading(T0, "100", "LUX", "")
-    rec.add_mark(T0 + timedelta(milliseconds=300), "3층 복도 입구")
+    rec.write_mark(T0 + timedelta(milliseconds=300), "3층 복도 입구")
     rec.write_reading(T0 + timedelta(seconds=1), "101", "LUX", "")
     rec.write_reading(T0 + timedelta(seconds=2), "102", "LUX", "")
     rec.close()
-    rows = read_rows(rec.path)
-    assert [r[4] for r in rows[1:]] == ["", "3층 복도 입구", ""]
+    rows = read_rows(rec.path)[1:]
+    assert [(r[2], r[4]) for r in rows] == [("100", ""), ("", "3층 복도 입구"), ("101", ""), ("102", "")]
 
 
-def test_several_marks_before_one_reading(tmp_path):
+def test_several_marks_are_separate_rows(tmp_path):
     rec = CsvRecorder(tmp_path / "a.csv")
     rec.open()
-    rec.add_mark(T0, "가")
-    rec.add_mark(T0, "나")
+    rec.write_mark(T0, "가")
+    rec.write_mark(T0, "나")
     rec.write_reading(T0 + timedelta(seconds=1), "5", "LUX", "")
     rec.close()
-    assert read_rows(rec.path)[1][4] == "가 / 나"
+    assert [r[4] for r in read_rows(rec.path)[1:]] == ["가", "나", ""]
 
 
-def test_stale_mark_gets_its_own_row(tmp_path):
-    """수신이 끊긴 동안 누른 지점 기록도 잃지 않는다."""
-    rec = CsvRecorder(tmp_path / "a.csv", memo_wait=2.0)
-    rec.open()
-    rec.add_mark(T0, "수신 없는 지점")
-    assert rec.flush_stale_marks(T0 + timedelta(seconds=1)) == 0
-    assert rec.flush_stale_marks(T0 + timedelta(seconds=2)) == 1
-    assert read_rows(rec.path)[1] == ["2026-12-14 13:05:00", "0", "", "", "수신 없는 지점", ""]
-    rec.write_reading(T0 + timedelta(seconds=3), "7", "LUX", "")
-    rec.close()
-    rows = read_rows(rec.path)
-    assert len(rows) == 3
-    assert rows[2][4] == ""
-
-
-def test_pending_mark_is_written_on_close(tmp_path):
+def test_row_kinds_are_counted_separately(tmp_path):
     rec = CsvRecorder(tmp_path / "a.csv")
     rec.open()
-    rec.add_mark(T0, "마지막 지점")
+    rec.write_reading(T0, "5", "LUX", "")
+    rec.write_reading(T0, "6", "LUX", "")
+    rec.write_reading(T0, "0.5", "Ft-cd", "")
+    rec.write_mark(T0, "가")
     rec.close()
-    assert read_rows(rec.path)[1][4] == "마지막 지점"
+    assert (rec.lux_rows, rec.other_rows, rec.mark_rows, rec.rows) == (2, 1, 1, 4)
 
 
 def test_memo_with_comma_quote_and_newline_roundtrips(tmp_path):
     memo = '창가, "A"구역\n둘째 줄'
     rec = CsvRecorder(tmp_path / "a.csv")
     rec.open()
-    rec.add_mark(T0, memo)
+    rec.write_mark(T0, memo)
     rec.write_reading(T0, "1", "code 99", "")
     rec.close()
-    row = read_rows(rec.path)[1]
-    assert row[4] == memo
-    assert row[3] == "code 99"
+    rows = read_rows(rec.path)
+    assert rows[1][4] == memo
+    assert rows[2][3] == "code 99"
 
 
 def test_creates_missing_folder(tmp_path):
@@ -172,3 +167,82 @@ def test_unique_path_for_other_file_kinds(tmp_path):
     raw.write_text("x")
     assert unique_path(tmp_path, T0, stem="raw", suffix=".log").name == "raw_20261214_130500_2.log"
     assert unique_path(tmp_path, T0, prefix="sim_").name == "sim_lux_20261214_130500.csv"
+
+
+# ------------------------------------------------------------- v1.2: 지점 CSV
+
+
+def ok_point(text="500"):
+    sample = LuxSample(
+        mono=1.0, time=datetime(2026, 12, 15, 14, 20, 31, 102_000), value=float(text),
+        text=text, unit="LUX", decimals=0, raw=b"",
+    )
+    return PointResult(sample, "정상", 0.4)
+
+
+PRESSED = datetime(2026, 12, 15, 14, 20, 31, 520_000)
+
+
+def test_point_file_format(tmp_path):
+    """수정 지시서의 예시와 같은 행이 나와야 한다."""
+    rec = PointRecorder(tmp_path / "p.csv")
+    rec.open()
+    rec.write_point("A", PRESSED, ok_point())
+    # 닫기 전에 이미 디스크에 있어야 한다
+    assert rec.path.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert read_rows(rec.path) == [
+        ["지점명", "누른 시각", "표본 수신 시각", "조도값", "단위", "상태"],
+        ["A", "2026-12-15 14:20:31.520", "2026-12-15 14:20:31.102", "500", "LUX", "정상"],
+    ]
+    rec.write_point("B", PRESSED, PointResult(None, "값 없음: 표본 경과 3.2초", 3.2))
+    rec.close()
+    assert read_rows(rec.path)[2] == ["B", "2026-12-15 14:20:31.520", "", "", "", "값 없음: 표본 경과 3.2초"]
+    assert rec.rows == 2
+
+
+def test_record_and_point_paths_are_a_pair(tmp_path):
+    first = unique_record_path(tmp_path, T0)
+    assert first.name == "lux_20261214_130500.csv"
+    assert points_path(first).name == "lux_20261214_130500_points.csv"
+    # 지점 파일만 남아 있어도 같은 이름을 다시 쓰지 않는다
+    points_path(first).write_text("keep")
+    second = unique_record_path(tmp_path, T0)
+    assert second.name == "lux_20261214_130500_2.csv"
+    assert points_path(second).name == "lux_20261214_130500_2_points.csv"
+    assert unique_record_path(tmp_path, T0, prefix="sim_").name == "sim_lux_20261214_130500.csv"
+
+
+def test_failed_row_leaves_nothing_behind_and_next_row_is_intact(tmp_path, monkeypatch):
+    """디스크 쓰기에 실패했다고 알린 행은 파일에 남지 않고, 다음 행과 붙지도 않는다."""
+    rec = PointRecorder(tmp_path / "p.csv")
+    rec.open()
+    rec.write_point("A", PRESSED, ok_point())
+    before = rec.path.read_bytes()
+
+    def fail(_f):
+        raise OSError("디스크가 가득 참")
+
+    with monkeypatch.context() as m:
+        m.setattr(rec, "_sync", fail)
+        with pytest.raises(OSError):
+            rec.write_point("실패", PRESSED, ok_point("1"))
+    assert rec.path.read_bytes() == before and rec.rows == 1
+    rec.write_point("B", PRESSED, ok_point("120"))
+    rec.close()
+    assert [r[0] for r in read_rows(rec.path)[1:]] == ["A", "B"]
+
+
+def test_file_is_removed_when_header_cannot_be_written(tmp_path, monkeypatch):
+    rec = PointRecorder(tmp_path / "p.csv")
+
+    def fail(_f):
+        raise OSError("디스크가 가득 참")
+
+    with monkeypatch.context() as m:
+        m.setattr(rec, "_sync", fail)
+        with pytest.raises(OSError):
+            rec.open()
+    assert not rec.is_open and not rec.path.exists()
+    rec.open()  # 다시 시도할 수 있다
+    rec.close()
+    assert len(read_rows(rec.path)) == 1
