@@ -83,6 +83,7 @@ def run_reader(
     mono: Callable[[], float] = mono_clock,
     raw: RawTap | None = None,
     on_raw_error: Callable[[Exception], None] | None = None,
+    assembler=None,
 ) -> None:
     """stop이 설정될 때까지 source에서 읽어 프레임 이벤트를 전달한다.
 
@@ -95,8 +96,12 @@ def run_reader(
 
     실제 시각(now)과 단조 시계(mono)는 바이트를 읽은 직후에 한 번씩 찍는다. 한 번에
     읽혀 함께 완성된 프레임들은 두 값이 모두 같다.
+
+    assembler는 바이트를 이벤트로 바꾸는 객체(feed, reset)다. 주지 않으면 조도계
+    프레임을 조립하고, GPS를 읽을 때는 gps.GpsDecoder를 준다.
     """
-    assembler = FrameAssembler()
+    if assembler is None:
+        assembler = FrameAssembler()
 
     while not stop.is_set():
         on_state(LinkState.CONNECTING, source.name)
@@ -156,8 +161,9 @@ if QThread is not None:
 
         def __init__(self, source, auto_reconnect: bool = True,
                      retry_delay: float = RETRY_DELAY, parent=None,
-                     mono: Callable[[], float] = mono_clock) -> None:
+                     mono: Callable[[], float] = mono_clock, assembler=None) -> None:
             super().__init__(parent)
+            self._assembler = assembler
             self._source = source
             self._auto_reconnect = auto_reconnect
             self._retry_delay = retry_delay
@@ -185,6 +191,7 @@ if QThread is not None:
                     mono=self._mono,
                     raw=self._raw_tap,
                     on_raw_error=lambda exc: self.raw_failed.emit(str(exc)),
+                    assembler=self._assembler,
                 )
             except Exception:
                 self.state_changed.emit(

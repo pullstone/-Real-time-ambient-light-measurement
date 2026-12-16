@@ -25,11 +25,13 @@ def build_parser() -> argparse.ArgumentParser:
         description=f"{APP_NAME} — Lutron LX-1148SD 조도계의 RS232 출력을 실시간으로 표시하고 CSV로 저장합니다.",
     )
     parser.add_argument("--simulate", action="store_true",
-                        help="장비 없이 가상 프레임으로 실행합니다.")
+                        help="장비 없이 가상 조도 프레임과 가상 GPS 경로로 실행합니다.")
     parser.add_argument("--sim-interval", type=float, default=1.0, metavar="초",
                         help="시뮬레이터의 프레임 간격 (기본 1.0초)")
     parser.add_argument("--sim-noise", action="store_true",
                         help="시뮬레이터에 잡음 바이트, 깨진 프레임, 모르는 단위 코드를 섞습니다.")
+    parser.add_argument("--sim-no-gps", action="store_true",
+                        help="시뮬레이터에서 가상 GPS 경로를 만들지 않습니다 (조도계만 쓰는 경우).")
     parser.add_argument("--config", metavar="파일",
                         help="설정을 저장할 INI 파일 경로 (기본: 사용자 프로필)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -97,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         simulate=args.simulate,
         sim_interval=args.sim_interval,
         sim_noise=args.sim_noise,
+        simulate_gps=args.simulate and not args.sim_no_gps,
     )
     install_exception_hooks(window)
     window.show()

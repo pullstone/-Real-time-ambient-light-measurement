@@ -123,7 +123,7 @@
 <main>
 
 <header class="cover">
-  <div class="kicker">사용 설명서 · 프로그램 버전 1.2.0</div>
+  <div class="kicker">사용 설명서 · 프로그램 버전 1.3.0</div>
   <h1>LX-1148SD 조도 모니터</h1>
   <p>Lutron LX-1148SD 조도계의 값을 PC에서 실시간으로 보고, CSV 파일로 저장하는 프로그램입니다.</p>
 </header>
@@ -152,6 +152,7 @@
     <li><a href="#log">진단 로그 읽는 법</a></li>
     <li><a href="#first">첫 연결 시험</a></li>
     <li><a href="#trouble">문제 해결</a></li>
+    <li><a href="#gps">GPS 위치 기록 (선택)</a></li>
   </ol>
 </nav>
 
@@ -205,7 +206,7 @@
 <!-- ============================================================ 4 -->
 <h2 id="screen"><span class="num">4</span>화면 구성</h2>
 <figure>
-  <img src="img/overview.png" alt="프로그램 전체 화면. 일곱 개 영역에 번호가 붙어 있다." width="1200" height="800">
+  <img src="img/overview.png" alt="프로그램 전체 화면. 여덟 개 영역에 번호가 붙어 있다." width="1200" height="800">
   <figcaption>전체 화면 (시뮬레이터 모드). 번호는 아래 표와 같습니다.</figcaption>
 </figure>
 <table>
@@ -215,8 +216,9 @@
   <tr><td class="n"><span class="badge">3</span></td><td>기록 (CSV)</td><td>기록 시작/정지, 저장된 조도·지점 건수, 저장 폴더 열기, 기록하지 않을 때의 경고</td></tr>
   <tr><td class="n"><span class="badge">4</span></td><td>지점 표시</td><td>메모 입력, 지점 기록 버튼, 기록한 지점과 확정된 값의 목록</td></tr>
   <tr><td class="n"><span class="badge">5</span></td><td>SD 카드 기록 비교</td><td>조도계 SD 카드 파일을 불러와 그래프에 겹치기, 값 해석 방식 선택</td></tr>
-  <tr><td class="n"><span class="badge">6</span></td><td>그래프</td><td>시간에 따른 조도 변화, 표시 구간 선택, 구간 최소·최대·평균</td></tr>
+  <tr><td class="n"><span class="badge">6</span></td><td>그래프</td><td>시간에 따른 조도 변화, 표시 구간 선택, 구간 최소·최대·평균. 옆의 <span class="ui">경로 (GPS)</span> 탭은 <a href="#route">15장</a></td></tr>
   <tr><td class="n"><span class="badge">7</span></td><td>진단</td><td>수신한 원본 데이터(16진수)와 오류 내용, 수신·실패 건수, LUX 수신 간격, 원본 바이트 저장 켜기/끄기</td></tr>
+  <tr><td class="n"><span class="badge">8</span></td><td>GPS 줄</td><td>GPS 연결/해제, 위치 상태와 위도·경도. GPS를 쓰지 않으면 안내 한 줄만 나옵니다(<a href="#gps">15장</a>)</td></tr>
 </table>
 
 <!-- ============================================================ 5 -->
@@ -331,7 +333,7 @@
 <!-- ============================================================ 7 -->
 <h2 id="graph"><span class="num">7</span>그래프</h2>
 <figure>
-  <img src="img/graph.png" alt="시간-조도 그래프. 세로 점선 두 개에 지점 메모가 붙어 있고, 커서 위치의 값이 아래에 표시된다." width="790" height="537">
+  <img src="img/graph.png" alt="시간-조도 그래프. 세로 점선 두 개에 지점 메모가 붙어 있고, 커서 위치의 값이 아래에 표시된다." width="790" height="443">
   <figcaption>그래프. 세로 점선은 지점 기록, 실선과 점은 마우스를 올린 위치입니다.</figcaption>
 </figure>
 <table>
@@ -411,6 +413,8 @@ B,2026-12-15 14:25:07.300,,,,값 없음: 표본 경과 3.2초</pre>
   <tr><td>지점 메모</td><td>메모 행에만 들어갑니다</td></tr>
   <tr><td>원본 프레임</td><td>조도계가 보낸 16바이트 원본. 값이 의심스러울 때 확인용</td></tr>
 </table>
+
+<p>GPS를 쓰면 두 파일 모두 뒤에 위치 열 7개가 더 붙습니다(<a href="#gpscsv">15장</a>).</p>
 
 <h3>Excel에서 열기</h3>
 <ul>
@@ -510,7 +514,7 @@ B,2026-12-15 14:25:07.300,,,,값 없음: 표본 경과 3.2초</pre>
 <!-- ============================================================ 11 -->
 <h2 id="settings"><span class="num">11</span>설정</h2>
 <figure>
-  <img src="img/settings.png" alt="설정 창. 통신 상자에 DTR 켜기, RTS 켜기, 제어선 조합 자동 시험 버튼, 자동 재연결이 있고, 판정 기준 상자에 기준 간격 T가 있고, 기록 상자에 자동 기록 체크박스와 저장 폴더 입력란이 있다." width="560" height="579">
+  <img src="img/settings.png" alt="설정 창. 조도계 통신 상자에 DTR 켜기, RTS 켜기, 제어선 조합 자동 시험 버튼, 자동 재연결이 있고, GPS 수신기 상자에 포트와 속도가 있고, 판정 기준 상자에 기준 간격 T가 있고, 기록 상자에 자동 기록 체크박스와 저장 폴더 입력란이 있다." width="560" height="694">
   <figcaption>연결 바의 [설정…]을 누르면 열립니다. 연결된 상태에서 연 모습입니다.</figcaption>
 </figure>
 <table>
@@ -520,6 +524,7 @@ B,2026-12-15 14:25:07.300,,,,값 없음: 표본 경과 3.2초</pre>
   <tr><td style="white-space:nowrap">제어선 조합 자동 시험…</td><td style="white-space:nowrap">—</td><td>네 가지 DTR/RTS 조합을 차례로 시험해 값이 들어오는 조합을 찾습니다. 아래 설명을 보세요. 연결된 상태에서만 누를 수 있습니다.</td></tr>
   <tr><td style="white-space:nowrap">자동 재연결</td><td style="white-space:nowrap">켬</td><td>케이블이 빠지면 2초마다 다시 연결을 시도합니다. 다음 연결부터 적용됩니다.</td></tr>
   <tr><td style="white-space:nowrap">기준 간격 T</td><td style="white-space:nowrap">1.00초</td><td>조도계가 값을 내보내는 간격(0.2~60초). 지점과 경고의 기준입니다. 아래 설명을 보세요. 바꾸면 바로 적용됩니다.</td></tr>
+  <tr><td style="white-space:nowrap">GPS 포트</td><td style="white-space:nowrap">사용 안 함</td><td>GPS 수신기를 쓸 때만 고릅니다. 조도계와 다른 포트여야 합니다. 자세한 것은 <a href="#gps">15장</a>.</td></tr>
   <tr><td style="white-space:nowrap">연결되면 자동으로 기록 시작</td><td style="white-space:nowrap">켬</td><td>[연결]하면 CSV 기록을 바로 시작하고 [해제]하면 정지합니다. 끄면 기록을 직접 켜고 꺼야 합니다.</td></tr>
   <tr><td style="white-space:nowrap">저장 폴더</td><td style="white-space:nowrap">문서\LuxMonitor</td><td>CSV 기록과 원본 바이트 파일이 저장되는 곳. 다음에 시작하는 기록부터 적용됩니다.</td></tr>
 </table>
@@ -597,7 +602,7 @@ B,2026-12-15 14:25:07.300,,,,값 없음: 표본 경과 3.2초</pre>
 
 <h3 id="rawlog">원본 바이트 저장</h3>
 <figure>
-  <img src="img/diag-panel.png" alt="진단 영역. LUX 수신 간격과 간격 측정 초기화 버튼이 있고, 오른쪽 위에 원본 바이트 저장과 원본 프레임(16진수) 표시 체크박스가 켜져 있다." width="790" height="206">
+  <img src="img/diag-panel.png" alt="진단 영역. LUX 수신 간격과 간격 측정 초기화 버튼이 있고, 오른쪽 위에 원본 바이트 저장과 원본 프레임(16진수) 표시 체크박스가 켜져 있다." width="790" height="218">
   <figcaption>진단 영역의 "원본 바이트 저장" (기본 켬)</figcaption>
 </figure>
 <p>화면의 로그는 프로그램을 끄면 사라집니다. <span class="ui">원본 바이트 저장</span>이 켜져 있으면, 포트에서 받은 바이트를 <strong>해석에 성공했는지와 관계없이 전부</strong> 저장 폴더의 <code>raw_날짜_시각.log</code> 파일에 남깁니다. 값이 이상하게 나오거나 아예 나오지 않을 때, 이 파일이 있으면 무엇이 들어왔는지 나중에 정확히 알 수 있습니다.</p>
@@ -665,7 +670,7 @@ B,2026-12-15 14:25:07.300,,,,값 없음: 표본 경과 3.2초</pre>
 <table>
   <tr><th>증상</th><th>확인할 것</th></tr>
   <tr><td>포트 목록에 "(검색된 COM 포트 없음)"</td><td>USB 케이블을 다시 꽂고 <span class="ui">[새로고침]</span>. 장치 관리자의 "포트(COM &amp; LPT)"에 <code>USB Serial Port</code>가 있는지 확인합니다. 느낌표가 있으면 드라이버가 설치되지 않은 것입니다.</td></tr>
-  <tr><td>"포트를 열 수 없음 … 액세스가 거부되었습니다"</td><td>다른 프로그램이나 이 프로그램의 다른 창이 같은 포트를 쓰고 있습니다. 그쪽을 닫으면 자동으로 다시 연결됩니다.</td></tr>
+  <tr><td>"다른 프로그램이 포트를 사용 중"</td><td>다른 프로그램이나 이 프로그램의 다른 창이 같은 포트를 쓰고 있습니다. 그쪽을 닫으면 자동으로 다시 연결됩니다. GPS 포트라면 u-center를 닫으세요.</td></tr>
   <tr><td>연결됨인데 "수신 없음" 경고</td><td>① 조도계 전원이 켜져 있는지(자동 꺼짐 포함) ② 3.5mm 플러그가 끝까지 들어갔는지 ③ ★ FTDI 포트를 골랐는지 확인합니다. ④ 그래도 안 되면 연결한 채로 <span class="ui">[설정…]</span> → <span class="ui">[제어선 조합 자동 시험…]</span>을 눌러 값이 들어오는 DTR/RTS 조합을 찾습니다(<a href="#linetest">11장</a>). 직접 해 보려면 설정에서 (DTR 켬, RTS 끔) → (켬, 켬) → (끔, 켬) → (끔, 끔) 순서로 바꿔 가며 조합마다 4~5초씩 기다립니다.</td></tr>
   <tr><td>"조도계가 조도 모드가 아닙니다" 경고</td><td>조도계의 FUNCTION 버튼을 3초 눌러 <code>LIgHt</code>로 바꿉니다. 이때의 값은 그래프와 CSV에 들어가지 않습니다(<a href="#mode">6장</a>).</td></tr>
   <tr><td>"LUX 아님 · 집계 제외" 경고</td><td>조도계의 단위를 LUX로 바꿉니다(<a href="#notlux">6장</a>).</td></tr>
@@ -692,13 +697,77 @@ B,2026-12-15 14:25:07.300,,,,값 없음: 표본 경과 3.2초</pre>
   <tr><th>키 / 옵션</th><th>동작</th></tr>
   <tr><td><kbd>Space</kbd></td><td>지점 기록</td></tr>
   <tr><td><kbd>Enter</kbd> (메모란에서)</td><td>적은 메모로 지점 기록</td></tr>
-  <tr><td><code>--simulate</code></td><td>장비 없이 가상 값으로 실행</td></tr>
+  <tr><td><code>--simulate</code></td><td>장비 없이 가상 값과 가상 GPS 경로로 실행</td></tr>
+  <tr><td><code>--sim-no-gps</code></td><td>시뮬레이터에서 가상 GPS를 끔</td></tr>
   <tr><td><code>--sim-interval 초</code></td><td>시뮬레이터의 값 간격 (기본 1초)</td></tr>
   <tr><td><code>--sim-noise</code></td><td>시뮬레이터에 깨진 데이터를 섞어 진단 기능을 시험</td></tr>
 </table>
 
+<!-- ============================================================ 15 -->
+<h2 id="gps"><span class="num">15</span>GPS 위치 기록 (선택)</h2>
+<p>u-blox 계열 GPS 수신기(포어스텍 FST-UEF9P)를 함께 연결하면, 조도값마다 그 순간의 위도·경도를 붙여 저장합니다. GPS가 없어도 나머지 기능은 똑같이 쓸 수 있습니다.</p>
+<div class="warn"><p><strong>확인된 범위.</strong> 실물 수신기와 통신되는 것까지 확인했고, 실제로 위치가 잡힌 상태에서는 아직 확인하지 못했습니다. 처음 쓸 때는 위치를 아는 곳에서 화면의 좌표를 지도와 비교해 주세요.</p></div>
+
+<h3>연결하기</h3>
+<ol class="steps">
+  <li>수신기에 안테나를 연결하고 USB로 PC에 꽂습니다.</li>
+  <li><strong>u-center가 켜져 있으면 닫습니다.</strong> 포트는 한 번에 한 프로그램만 쓸 수 있어 u-center와 동시에 사용할 수 없습니다.</li>
+  <li><span class="ui">[설정…]</span>의 <span class="ui">GPS 포트</span>에서 <span class="ui">◆ u-blox GPS</span>로 시작하는 항목을 고르고 확인을 누릅니다. 처음 한 번만 하면 됩니다.</li>
+  <li><span class="ui">[연결]</span>을 누르면 조도계와 GPS가 함께 연결됩니다. <span class="ui">[GPS 연결]</span>로 GPS만 따로 연결할 수도 있습니다.</li>
+  <li><strong>실외의 하늘이 트인 곳으로 나갑니다.</strong> 실내에서는 위치가 잡히지 않습니다.</li>
+</ol>
+
+<h3>GPS 줄 읽기</h3>
+<figure>
+  <img src="img/gps-panel.png" alt="GPS 줄. GPS RTK 고정, 위성 21, HDOP 0.60, 위도와 경도, 고도가 한 줄에 있고 아랫줄에 GPS 시각과 PC 시계 차이가 있다." width="790" height="47">
+  <figcaption>위치가 잡힌 모습 (시뮬레이터 모드. 가상 위치입니다.)</figcaption>
+</figure>
+<table>
+  <tr><th>표시</th><th>뜻과 할 일</th></tr>
+  <tr><td>GPS 일반 · DGPS · RTK 부동 · RTK 고정</td><td>위치가 잡혔습니다. 뒤로 갈수록 정밀합니다. RTK는 보정 신호가 수신기에 들어갈 때만 나옵니다.</td></tr>
+  <tr><td>GPS 위치 없음</td><td>수신기와 통신은 되지만 위치를 구하지 못했습니다. 실외의 트인 곳에서 몇 분 기다립니다. 위성 수가 계속 0이면 안테나 연결을 확인합니다.</td></tr>
+  <tr><td>⚠ GPS 수신 없음</td><td>5초 이상 아무 문장도 오지 않았습니다. 전원, 케이블, 포트 선택을 확인합니다.</td></tr>
+  <tr><td>⚠ GPS 위치 문장 없음</td><td>수신기가 위치 문장을 내보내지 않습니다. u-center에서 GGA·RMC 또는 NAV-PVT 출력을 켜야 합니다.</td></tr>
+  <tr><td>GPS 재연결 시도 중…</td><td>케이블이 빠졌거나 다른 프로그램이 포트를 쓰고 있습니다. 해결되면 자동으로 다시 연결됩니다.</td></tr>
+</table>
+<p>"PC 시계가 GPS보다 N초 빠름/느림"에는 수신기가 값을 보내는 데 걸린 시간(보통 1초 미만)이 포함되어 있습니다. 몇 초 이상 차이 나면 Windows의 시각 동기화를 해 주세요. 받은 원본은 진단 영역의 <span class="ui">GPS 원본</span> 탭에서 볼 수 있습니다.</p>
+
+<h3 id="gpscsv">CSV에 추가되는 열</h3>
+<table>
+  <tr><th>열</th><th>설명</th></tr>
+  <tr><td>위도 · 경도</td><td>십진수 도. 남위와 서경은 음수</td></tr>
+  <tr><td>고도</td><td>평균 해수면 기준 m</td></tr>
+  <tr><td>GPS 품질</td><td>0 없음, 1 일반, 2 DGPS, 4 RTK 고정, 5 RTK 부동</td></tr>
+  <tr><td>위성 수 · HDOP</td><td>HDOP은 작을수록 위성 배치가 좋습니다</td></tr>
+  <tr><td>GPS 시각(UTC)</td><td>위치를 잰 시각. 한국 시간은 여기에 9시간을 더합니다</td></tr>
+</table>
+<ul>
+  <li>조도값을 받은 순간에 가장 최근이던 위치를 붙입니다. <strong>2초 이상 지난 위치는 쓰지 않고 빈칸</strong>으로 둡니다.</li>
+  <li>위치가 잡히지 않았으면 위도·경도·고도가 빈칸입니다. 조도 기록은 계속됩니다.</li>
+  <li>기록하는 중에 GPS를 켜면, 위치 열이 있는 새 파일로 이어서 기록합니다.</li>
+</ul>
+
+<h3 id="route">경로 보기</h3>
+<figure>
+  <img src="img/route.png" alt="경로 보기. 걸어간 길이 점으로 이어지고, 조도가 높은 곳일수록 짙은 파란색이다." width="790" height="443">
+  <figcaption>경로 (GPS) 탭 (시뮬레이터 모드의 가상 경로). 짙을수록 밝은 곳, 주황색 고리가 지금 위치입니다.</figcaption>
+</figure>
+<ul>
+  <li>지도는 나오지 않습니다. 첫 점에서 동서·남북으로 몇 m 떨어졌는지로 그립니다.</li>
+  <li>점에 마우스를 올리면 시각, 조도, 위도·경도가 아래에 표시됩니다. 드래그로 옮기고 휠로 확대하며, <span class="ui">[전체 보기]</span>로 되돌립니다.</li>
+  <li><span class="ui">[기록 파일 열기…]</span>로 지난번에 GPS와 함께 기록한 연속 파일(<code>lux_날짜_시각.csv</code>)을 볼 수 있습니다.</li>
+</ul>
+
+<h3 id="sdgps">SD 카드 기록에 위치 붙이기</h3>
+<ol class="steps">
+  <li><a href="#sd">10장</a>처럼 SD 파일을 불러오고, <strong>시각 보정을 먼저 맞춥니다.</strong> 조도계 시계가 틀리면 엉뚱한 위치가 붙습니다.</li>
+  <li>SD 영역의 파일 이름 옆에 "위치 결합 N행"이 나옵니다. 위치는 이번에 받은 것과, 경로 탭의 <span class="ui">[기록 파일 열기…]</span>로 불러온 파일의 것을 씁니다.</li>
+  <li>경로 탭의 자료를 <span class="ui">SD 카드 (위치 결합)</span>으로 바꾸면 경로로 볼 수 있습니다.</li>
+  <li><span class="ui">[위치 붙여 저장…]</span>으로 새 CSV를 만듭니다. 2초 안쪽에 맞는 위치가 없는 행은 위치 칸이 빈 채로 남습니다.</li>
+</ol>
+
 <footer>
-  LX-1148SD 조도 모니터 v1.2.0 사용 설명서 · 화면은 시뮬레이터 모드와 시험용 가짜 입력으로 촬영 · 설치와 빌드 방법은 프로그램 폴더의 README.md 참고
+  LX-1148SD 조도 모니터 v1.3.0 사용 설명서 · 화면은 시뮬레이터 모드와 시험용 가짜 입력으로 촬영 · 설치와 빌드 방법은 프로그램 폴더의 README.md 참고
 </footer>
 
 </main>

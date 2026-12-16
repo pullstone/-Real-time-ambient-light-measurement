@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QSettings, QStandardPaths
 
+from .sources import GPS_BAUDRATE
 from .validity import BASE_INTERVAL_DEFAULT, clamp_base_interval
 
 ORGANIZATION = "LuxMonitor"
@@ -80,6 +81,27 @@ class AppSettings:
     @base_interval.setter
     def base_interval(self, value: float) -> None:
         self._s.setValue("timing/base_interval", clamp_base_interval(value))
+
+    # GPS 수신기의 포트. 빈 문자열이면 GPS를 쓰지 않는다.
+    @property
+    def gps_port(self) -> str:
+        return str(self._s.value("gps/port", "") or "")
+
+    @gps_port.setter
+    def gps_port(self, value: str) -> None:
+        self._s.setValue("gps/port", value)
+
+    @property
+    def gps_baudrate(self) -> int:
+        try:
+            value = int(self._s.value("gps/baudrate", GPS_BAUDRATE))
+        except (TypeError, ValueError):
+            return GPS_BAUDRATE
+        return value if value > 0 else GPS_BAUDRATE
+
+    @gps_baudrate.setter
+    def gps_baudrate(self, value: int) -> None:
+        self._s.setValue("gps/baudrate", int(value))
 
     @property
     def save_dir(self) -> str:

@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -44,8 +45,18 @@ from ..sdcard import SdLog, decimals_needed, load_sd_file
 from ..settings import AppSettings
 from ..sources import SerialSource, SimSource, list_ports
 from ..stats import TimeSeries, interval_stats
+from ..track import (
+    LuxTrack,
+    RecordFile,
+    RecordFormatError,
+    load_record_csv,
+    match_positions,
+    save_sd_with_positions,
+)
 from ..validity import LUX_UNIT_NAME, Alert, FrameKind, PointResult, SampleTracker
+from .gps_panel import GpsPanel
 from .line_test_dialog import LineTestDialog, on_off
+from .route_view import LOADED, SD, RouteView
 from .settings_dialog import SettingsDialog
 
 TICK_MS = 250
@@ -111,6 +122,8 @@ class MainWindow(QMainWindow):
         sim_noise: bool = False,
         source_factory=None,
         clock=mono_clock,
+        gps_source_factory=None,
+        simulate_gps: bool = False,
     ) -> None:
         super().__init__()
         self.settings = settings
@@ -119,6 +132,8 @@ class MainWindow(QMainWindow):
         self._sim_noise = sim_noise
         # 테스트용: 실제 포트 대신 쓸 입력원을 만드는 함수. 보통은 None.
         self._source_factory = source_factory
+        self._gps_source_factory = gps_source_factory
+        self._simulate_gps = simulate_gps  # 가상 GPS 경로도 함께 만든다 (--simulate의 기본)
         self._retry_delay = RETRY_DELAY
         # 단조 시계. 수신 스레드도 같은 것을 쓴다 (테스트에서 바꿔 끼울 수 있다).
         self._clock = clock
@@ -139,6 +154,8 @@ class MainWindow(QMainWindow):
         self._sd_t: np.ndarray | None = None  # 시각 보정을 더한 값
         self._sd_v: np.ndarray | None = None
         self._sd_decimals = 0
+        self._sd_matches: list = []  # SD의 LUX 행마다 (GPS 값, 시각 차이) 또는 None
+        self._record_file: RecordFile | None = None  # 경로 보기로 불러온 기록 파일
 
         self._thread: ReaderThread | None = None
         self._old_threads: list[ReaderThread] = []
@@ -215,12 +232,18 @@ class MainWindow(QMainWindow):
         body.addWidget(left_widget)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.addWidget(self._build_graph_panel())
+        splitter.addWidget(self._build_view_tabs())
         splitter.addWidget(self._build_diagnostics_panel())
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([520, 200])
-        body.addWidget(splitter, 1)
+        # GPS 상태 줄은 오른쪽 열 위에 둔다. 왼쪽 열이 이미 높이를 다 쓰고 있어, 창 전체에
+        # 한 줄을 더하면 작은 노트북 화면을 넘친다.
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        right.addWidget(self._build_gps_panel())
+        right.addWidget(splitter, 1)
+        body.addLayout(right, 1)
 
         # 단축키 Space: 지점 기록. 메모 입력란에 글자를 치는 중에는 공백이 입력된다.
         self._space = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
@@ -251,6 +274,26 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.status_label, 1)
         self._set_status(C_INK2, "연결 안 됨")
         return bar
+
+    def _build_gps_panel(self) -> QWidget:
+        self.gps_panel = GpsPanel(
+            self.settings, self._clock, simulate=self._simulate, sim_gps=self._simulate_gps, sim_noise=self._sim_noise,
+            source_factory=self._gps_source_factory, parent=self,
+        )
+        self.gps_panel.log_message.connect(self.log)
+        self.gps_panel.raw_text.connect(self._append_gps_raw)
+        return self.gps_panel
+
+    def _build_view_tabs(self) -> QWidget:
+        self.view_tabs = QTabWidget()
+        self.view_tabs.setDocumentMode(True)
+        self.view_tabs.tabBar().setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Space가 지점 기록으로 가게 한다
+        self.view_tabs.addTab(self._build_graph_panel(), "조도 그래프")
+        self.route_view = RouteView()
+        self.route_view.open_requested.connect(self._choose_record_file)
+        self.route_view.source_changed.connect(self._on_route_source_changed)
+        self.view_tabs.addTab(self.route_view, "경로 (GPS)")
+        return self.view_tabs
 
     def _build_display_card(self) -> QWidget:
         card = QFrame()
@@ -424,6 +467,14 @@ class MainWindow(QMainWindow):
         self.sd_offset.valueChanged.connect(self._on_sd_offset_changed)
         row2.addWidget(self.sd_offset)
         row2.addStretch(1)
+        self.btn_sd_gps = QPushButton("위치 붙여 저장…")
+        self.btn_sd_gps.setToolTip(
+            "SD 기록의 각 행에, 보정한 시각과 2초 안쪽으로 가장 가까운 GPS 위치를 붙여 CSV로 저장합니다.\n"
+            "위치는 이번 실행에서 받은 것과 [경로] 탭에서 불러온 기록 파일의 것을 씁니다."
+        )
+        self.btn_sd_gps.setEnabled(False)
+        self.btn_sd_gps.clicked.connect(self._choose_sd_gps_file)
+        row2.addWidget(self.btn_sd_gps)
         layout.addLayout(row2)
         self.sd_nul_check = QCheckBox("빈 문자(NUL)를 소수점으로 해석")
         self.sd_nul_check.setToolTip(
@@ -442,7 +493,7 @@ class MainWindow(QMainWindow):
     def _build_graph_panel(self) -> QWidget:
         panel = QWidget()
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 4, 0, 0)
         layout.setSpacing(4)
 
         header = QHBoxLayout()
@@ -532,7 +583,8 @@ class MainWindow(QMainWindow):
         self.raw_check.setChecked(True)
         header.addWidget(self.raw_check)
         clear = QPushButton("로그 지우기")
-        clear.clicked.connect(lambda: self.log_view.clear())
+        clear.setToolTip("지금 보고 있는 탭의 내용을 지웁니다.")
+        clear.clicked.connect(lambda: self.log_tabs.currentWidget().clear())
         header.addWidget(clear)
         layout.addLayout(header)
 
@@ -552,15 +604,21 @@ class MainWindow(QMainWindow):
         interval_row.addWidget(self.btn_interval_reset)
         layout.addLayout(interval_row)
 
-        self.log_view = QPlainTextEdit()
-        self.log_view.setReadOnly(True)
-        self.log_view.setMaximumBlockCount(2000)
-        self.log_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         mono = QFont("Consolas")
         mono.setStyleHint(QFont.StyleHint.Monospace)
         mono.setPointSize(9)
-        self.log_view.setFont(mono)
-        layout.addWidget(self.log_view, 1)
+        self.log_view = QPlainTextEdit()  # 프로그램 로그와 조도계 원본 프레임
+        self.gps_log_view = QPlainTextEdit()  # GPS 수신기가 보낸 문장
+        self.log_tabs = QTabWidget()
+        self.log_tabs.setDocumentMode(True)
+        self.log_tabs.tabBar().setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for view, title in ((self.log_view, "조도계 · 프로그램"), (self.gps_log_view, "GPS 원본")):
+            view.setReadOnly(True)
+            view.setMaximumBlockCount(2000)
+            view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            view.setFont(mono)
+            self.log_tabs.addTab(view, title)
+        layout.addWidget(self.log_tabs, 1)
         self._update_counts()
         self._update_intervals()
         return box
@@ -599,6 +657,13 @@ class MainWindow(QMainWindow):
             head = f"{stamp}  {prefix}" if i == 0 else " " * (len(stamp) + 2)
             text = html.escape(head + line).replace(" ", "&nbsp;")
             self.log_view.appendHtml(f'<span style="color:{color}">{text}</span>')
+        if follow:
+            bar.setValue(bar.maximum())
+
+    def _append_gps_raw(self, text: str) -> None:
+        bar = self.gps_log_view.verticalScrollBar()
+        follow = bar.value() >= bar.maximum() - 2
+        self.gps_log_view.appendPlainText(text)
         if follow:
             bar.setValue(bar.maximum())
 
@@ -654,7 +719,11 @@ class MainWindow(QMainWindow):
             combo.addItem("(검색된 COM 포트 없음)", None)
         index = combo.findData(wanted) if wanted else -1
         if index < 0:
-            index = next((i for i, p in enumerate(ports) if p.is_ftdi), 0)
+            # GPS 포트로 정해 둔 것과 u-blox 장치는 조도계 포트로 자동 선택하지 않는다.
+            gps = self.settings.gps_port
+            index = next((i for i, p in enumerate(ports) if p.is_ftdi and p.device != gps), -1)
+            if index < 0:
+                index = next((i for i, p in enumerate(ports) if not p.is_ublox and p.device != gps), 0)
         combo.setCurrentIndex(index)
         combo.blockSignals(False)
         self._known_ports = tuple(p.device for p in ports)
@@ -698,6 +767,13 @@ class MainWindow(QMainWindow):
                     self, "연결", "연결할 COM 포트가 없습니다.\nUSB 케이블을 꽂고 [새로고침]을 누르세요."
                 )
                 return
+            if device == self.settings.gps_port:
+                QMessageBox.warning(
+                    self, "연결",
+                    f"{device}은(는) GPS 포트로 정해져 있습니다.\n"
+                    "조도계 포트를 다르게 고르거나 [설정]에서 GPS 포트를 바꾸세요.",
+                )
+                return
             self.settings.port = device
             source = SerialSource(device, dtr=self.settings.dtr, rts=self.settings.rts)
 
@@ -723,6 +799,7 @@ class MainWindow(QMainWindow):
         if self.raw_capture_check.isChecked():
             self._start_raw_capture()
         thread.start()
+        self.gps_panel.connect_gps()  # GPS를 쓰도록 설정되어 있을 때만, 아직 연결 전이면 함께 연결한다
 
     def disconnect_device(self) -> None:
         thread = self._thread
@@ -746,7 +823,9 @@ class MainWindow(QMainWindow):
 
         기록을 닫기 전에 불러야 마지막 수신분이 원본 바이트 로그에만 있고 CSV에는 없는 일이 없다.
         """
-        QCoreApplication.sendPostedEvents(self, QEvent.Type.MetaCall.value)
+        # 조도 프레임에 붙일 위치가 먼저 반영되어 있도록 GPS 쪽부터 처리한다.
+        for receiver in (self.gps_panel, self):
+            QCoreApplication.sendPostedEvents(receiver, QEvent.Type.MetaCall.value)
 
     def _stop_auto_record(self) -> None:
         """자동 기록이 켜져 있으면, 연결이 끝날 때 기록도 정지한다."""
@@ -962,9 +1041,10 @@ class MainWindow(QMainWindow):
         # 상단 값(LUX와 타 단위)은 원래 단위 그대로 보여 주고 연속 CSV에 남긴다.
         self.value_label.setText(with_commas(r.text))
         self.unit_label.setText(r.unit)
+        fix = self.gps_panel.fix_at(stamped.mono)  # 이 프레임을 받은 순간에 가장 최근이던 GPS 값
         if self._recorder is not None:
             try:
-                self._recorder.write_reading(when, r.text, r.unit, hex_dump(r.raw))
+                self._recorder.write_reading(when, r.text, r.unit, hex_dump(r.raw), fix)
             except OSError as exc:
                 self._stop_record_on_error(exc)
         if kind is not FrameKind.LUX:
@@ -973,6 +1053,8 @@ class MainWindow(QMainWindow):
         # 여기부터는 유효 LUX만: 그래프, 통계, 수신 간격.
         self._decimals = r.decimals
         self._series.append(when.timestamp(), r.value)
+        if self.gps_panel.enabled:
+            self.route_view.add_live(when.timestamp(), r.value, fix)
         self._lux_segments[-1].append(stamped.mono)
         self._intervals_changed = True
         return True
@@ -1004,6 +1086,9 @@ class MainWindow(QMainWindow):
         receiving = self._tracker.last_frame_mono is not None and alert is not Alert.NO_DATA
         if self._intervals_changed:
             self._update_intervals()
+
+        self.gps_panel.refresh()
+        self.route_view.refresh()
 
         # 값이 들어오는데 기록하고 있지 않으면 기록 상자에 알린다.
         self.record_warn.setVisible(receiving and self._recorder is None)
@@ -1125,7 +1210,8 @@ class MainWindow(QMainWindow):
         now = datetime.now()
         try:
             recorder = CsvRecorder(
-                unique_record_path(self.settings.save_dir, now, prefix=self._file_prefix)
+                unique_record_path(self.settings.save_dir, now, prefix=self._file_prefix),
+                gps=self.gps_panel.enabled,
             )
             recorder.open()
         except OSError as exc:
@@ -1139,7 +1225,7 @@ class MainWindow(QMainWindow):
             return
         self._recorder = recorder
         self._point_errors = 0
-        self._points = PointRecorder(points_path(recorder.path))
+        self._points = PointRecorder(points_path(recorder.path), gps=recorder.gps)
         try:
             self._points.open()
         except OSError as exc:
@@ -1147,7 +1233,8 @@ class MainWindow(QMainWindow):
             self.log(f"{POINT_SAVE_FAILED}: 지점 파일을 만들 수 없습니다 (연속 기록은 계속합니다): {exc}", "error")
         self.btn_record.setText("■ 기록 정지")
         self.record_warn.hide()
-        self.log(f"기록 시작{' (연결되어 자동으로)' if auto else ''}: {recorder.path}")
+        self.log(f"기록 시작{' (연결되어 자동으로)' if auto else ''}: {recorder.path}"
+                 + (" — GPS 위치 열 포함" if recorder.gps else ""))
         if self._points.is_open:
             self.log(f"지점 파일: {self._points.path}")
 
@@ -1253,7 +1340,8 @@ class MainWindow(QMainWindow):
                  "warn" if note or not result.ok else "info")
 
         self.memo_edit.clear()
-        self.plot.setFocus()
+        self.memo_edit.clearFocus()
+        (self.route_view if self.route_view.isVisible() else self.plot).setFocus()
 
     def _save_point(self, memo: str, now: datetime, result: PointResult) -> str:
         """지점 하나를 두 파일에 한 행씩 쓴다. 저장하지 못했으면 목록에 붙일 말을 돌려준다."""
@@ -1264,7 +1352,9 @@ class MainWindow(QMainWindow):
             if not self._points.is_open:
                 self._points.open()
                 self.log(f"지점 파일: {self._points.path}")
-            self._points.write_point(memo, now, result)
+            # 확정한 표본을 받은 순간의 위치. 연속 CSV의 같은 행과 같은 값이다.
+            fix = self.gps_panel.fix_at(result.sample.mono) if result.sample is not None else None
+            self._points.write_point(memo, now, result, fix)
         except OSError as exc:
             note = POINT_SAVE_FAILED
             self._point_errors += 1
@@ -1339,7 +1429,8 @@ class MainWindow(QMainWindow):
         self._rebuild_sd_arrays()
         self._refresh_sd_curve()
         self._show_legend(True)
-        self._update_sd_info()
+        self.btn_sd_gps.setEnabled(True)
+        self._match_sd()
         self.log(
             f"SD 파일 불러옴: {path.name} — LUX {len(sd.lux_records):,}행, "
             f"{sd.start:%Y-%m-%d %H:%M:%S} ~ {sd.end:%Y-%m-%d %H:%M:%S}"
@@ -1388,8 +1479,10 @@ class MainWindow(QMainWindow):
             return
         values = self._sd_v
         d = self._sd_decimals
+        matched = sum(m is not None for m in self._sd_matches)
         self.sd_info.setText(
             f"{self._sd_name} — LUX {len(sd.lux_records):,}행"
+            + (f" (위치 결합 {matched:,}행)" if matched or self._has_positions() else "")
             + (f"\nLUX 아님 제외 {sd.excluded_rows:,}행 ({self._excluded_units(sd)})" if sd.excluded_rows else "")
             + (f" (건너뜀 {len(sd.skipped)}행)" if sd.skipped else "")
             + f"\n{sd.start:%Y-%m-%d %H:%M:%S} ~ {sd.end:%H:%M:%S}"
@@ -1411,6 +1504,7 @@ class MainWindow(QMainWindow):
         # 다시 정렬하지 않는다: 보관해 둔 시각 배열에 보정값만 더한다.
         if self._sd_t0 is not None:
             self._sd_t = self._sd_t0 + float(self.sd_offset.value())
+            self._match_sd()
         self._refresh_sd_curve()
 
     def _on_sd_nul_toggled(self, checked: bool) -> None:
@@ -1418,7 +1512,7 @@ class MainWindow(QMainWindow):
             return
         self._rebuild_sd_arrays()
         self._refresh_sd_curve()
-        self._update_sd_info()
+        self._match_sd()
         self.log(
             "SD 값 해석을 바꿨습니다: "
             + ("빈 문자(NUL)를 소수점으로 봅니다." if checked else "빈 문자(NUL)를 지웁니다 (기본).")
@@ -1429,6 +1523,9 @@ class MainWindow(QMainWindow):
         self._sd_name = ""
         self._sd_t0 = self._sd_t = self._sd_v = None
         self._sd_decimals = 0
+        self._sd_matches = []
+        self.btn_sd_gps.setEnabled(False)
+        self.route_view.set_track(SD, LuxTrack())
         self._sd_curve.setData([], [])
         self._show_legend(False)
         self.btn_sd_clear.setEnabled(False)
@@ -1437,6 +1534,87 @@ class MainWindow(QMainWindow):
         if self._range_key == RANGE_SD:
             self.set_range("all")
         self.log("SD 카드 기록을 그래프에서 지웠습니다.")
+
+    # ------------------------------------------------- SD 기록에 GPS 위치 붙이기
+
+    def _has_positions(self) -> bool:
+        return len(self.gps_panel.positions) > 0 or self._record_file is not None
+
+    def _match_sd(self) -> None:
+        """SD의 LUX 행마다 보정한 시각과 가장 가까운 위치를 찾는다."""
+        arrays = self._sd_arrays()
+        if arrays is None:
+            return
+        sources = [self.gps_panel.positions]
+        if self._record_file is not None:
+            sources.append(self._record_file.positions)
+        times, values = arrays
+        self._sd_matches = match_positions(times, sources)
+        track = LuxTrack()
+        for t, value, match in zip(times.tolist(), values.tolist(), self._sd_matches):
+            track.add(t, value, match[0] if match is not None else None)
+        self.route_view.set_track(SD, track)
+        self._update_sd_info()
+
+    def _choose_sd_gps_file(self) -> None:
+        name = f"{Path(self._sd_name).stem}_gps.csv"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "위치를 붙인 SD 기록 저장", str(Path(self.settings.save_dir) / name), "CSV (*.csv)"
+        )
+        if path:
+            self.save_sd_gps(path)
+
+    def save_sd_gps(self, path: str | Path) -> bool:
+        if self._sd_t0 is None:
+            return False
+        self._match_sd()  # 불러온 뒤에 더 받은 위치까지 반영한다
+        matched = sum(m is not None for m in self._sd_matches)
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            save_sd_with_positions(
+                path, self._sd_t0.tolist(), float(self.sd_offset.value()), self._sd_v.tolist(),
+                self._sd_decimals, self._sd_matches,
+            )
+        except OSError as exc:
+            self.log(f"위치를 붙인 SD 기록을 저장하지 못했습니다: {exc}", "error")
+            QMessageBox.warning(self, "SD 기록", f"저장하지 못했습니다.\n{exc}")
+            return False
+        self.log(
+            f"위치를 붙인 SD 기록 저장: {len(self._sd_matches):,}행 가운데 {matched:,}행에 위치 있음 → {path}",
+            "info" if matched else "warn",
+        )
+        return True
+
+    def _choose_record_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "GPS 위치가 든 기록 파일 열기", self.settings.save_dir, "CSV 기록 (*.csv);;모든 파일 (*)"
+        )
+        if path:
+            self.load_record_path(path)
+
+    def load_record_path(self, path: str | Path) -> bool:
+        """지난 기록(연속 CSV)을 경로 보기에 불러온다. 그 위치는 SD 기록과 맞출 때도 쓴다."""
+        path = Path(path)
+        try:
+            record = load_record_csv(path)
+        except (OSError, RecordFormatError) as exc:
+            self.log(f"기록 파일을 불러올 수 없습니다: {path.name} — {exc}", "error")
+            QMessageBox.warning(self, "기록 파일", f"불러올 수 없습니다.\n{exc}")
+            return False
+        self._record_file = record
+        self.log(
+            f"기록 파일 불러옴: {path.name} — 위치가 있는 조도값 {len(record.track):,}개, "
+            f"위치 없음 {record.track.without_position:,}개"
+            + (f", 해석하지 못한 행 {record.skipped:,}개" if record.skipped else ""),
+            "warn" if record.skipped else "info",
+        )
+        self.route_view.set_track(LOADED, record.track, show=True)
+        self._match_sd()
+        return True
+
+    def _on_route_source_changed(self, key: str) -> None:
+        if key == SD:
+            self._match_sd()
 
     def _sd_arrays(self) -> tuple[np.ndarray, np.ndarray] | None:
         """(시각 보정을 더한 시각 배열, 값 배열). 미리 만들어 둔 배열을 그대로 돌려준다."""
@@ -1473,11 +1651,13 @@ class MainWindow(QMainWindow):
 
     def _open_settings(self) -> None:
         can_test, note = self.line_test_available()
+        gps_before = (self.settings.gps_port, self.settings.gps_baudrate)
         dialog = SettingsDialog(
             self.settings,
             self,
             line_test=self.run_line_test if can_test else None,
             line_test_note=note,
+            lux_port="" if self._simulate else str(self.port_combo.currentData() or ""),
         )
         accepted = bool(dialog.exec())
         if accepted:
@@ -1489,8 +1669,11 @@ class MainWindow(QMainWindow):
                 f"(지점 유효 한계 {self._tracker.point_limit:g}초, 경고 {self._tracker.stale_limit:g}초), "
                 f" DTR {on_off(self.settings.dtr)}, RTS {on_off(self.settings.rts)}, "
                 f"자동 재연결 {on_off(self.settings.auto_reconnect)}, "
-                f"자동 기록 {on_off(self.settings.auto_record)}, 저장 폴더 {self.settings.save_dir}"
+                f"자동 기록 {on_off(self.settings.auto_record)}, 저장 폴더 {self.settings.save_dir}, "
+                f"GPS 포트 {self.settings.gps_port or '사용 안 함'}"
             )
+            if not self._simulate and (self.settings.gps_port, self.settings.gps_baudrate) != gps_before:
+                self._apply_gps_settings()
         # 취소했더라도, 연결 중인 포트는 항상 저장된 설정과 같게 맞춘다
         # (제어선 시험에서 조합을 골라 저장한 뒤 설정 창을 취소한 경우 등).
         if self._thread is not None and not self._simulate:
@@ -1503,6 +1686,19 @@ class MainWindow(QMainWindow):
                     self.log("연결 중인 포트에 DTR/RTS 설정을 적용했습니다. (자동 재연결 설정은 다음 연결부터 적용)")
             if self._link_up:
                 self._set_status(C_GOOD, f"연결됨: {self._connected_detail()}")
+
+    def _apply_gps_settings(self) -> None:
+        """GPS 포트나 속도가 바뀌었다. 쓰던 중이면 새 설정으로 다시 연결한다."""
+        was_running = self.gps_panel.running
+        self.gps_panel.disconnect_gps()
+        if was_running or self._thread is not None:
+            self.gps_panel.connect_gps()
+        self.gps_panel.refresh()
+        if self._recorder is not None and self.gps_panel.enabled and not self._recorder.gps:
+            # 기록 중인 파일에는 위치를 적을 열이 없다. 새 파일로 이어 기록한다.
+            self.log("GPS를 쓰도록 바꿔, 위치 열이 있는 새 파일로 이어서 기록합니다.")
+            self.stop_record()
+            self.start_record()
 
     # ------------------------------------------------------- 제어선 조합 자동 시험
 
@@ -1565,6 +1761,7 @@ class MainWindow(QMainWindow):
             thread.wait(3000)
             self._drain_reader_events()
             thread.set_raw_sink(None)
+        self.gps_panel.shutdown()
         if self._recorder is not None:
             self.stop_record()
         self._stop_raw_capture()

@@ -14,6 +14,9 @@
   그때까지의 데이터가 파일에 남는다.
 - 한 줄을 쓰다 실패하면 쓰던 조각을 지운다. "실패"로 알린 행이 나중에 파일에
   나타나거나 다음 행과 붙어 버리지 않는다.
+
+GPS를 쓰는 경우(gps=True) 두 파일 모두 원래 열 뒤에 GPS 열 7개가 더 붙는다.
+쓰지 않으면 열 구성은 GPS 기능이 없던 때와 같다.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+from .gps import GPS_HEADER, GpsFix, gps_columns
 from .rawlog import format_stamp
 from .validity import PointResult, is_lux_unit_name
 
@@ -144,8 +148,9 @@ def _encode(row: list[str]) -> bytes:
 class CsvRecorder(_CsvFile):
     """연속 CSV: 들어온 값과 지점 메모를 시간 순으로 적는다."""
 
-    def __init__(self, path: str | Path) -> None:
-        super().__init__(path, HEADER)
+    def __init__(self, path: str | Path, gps: bool = False) -> None:
+        super().__init__(path, HEADER + GPS_HEADER if gps else HEADER)
+        self.gps = gps
         self.lux_rows = 0  # 조도(LUX) 행의 수
         self.other_rows = 0  # LUX가 아닌 단위로 들어온 행의 수
         self.mark_rows = 0  # 지점 메모 행의 수
@@ -155,9 +160,10 @@ class CsvRecorder(_CsvFile):
         """머리글을 뺀 전체 행의 수."""
         return self.lux_rows + self.other_rows + self.mark_rows
 
-    def write_reading(self, when: datetime, value_text: str, unit: str, raw_hex: str) -> None:
-        """측정값 행 하나를 즉시 파일에 쓴다."""
-        self._write_row([*time_columns(when), value_text, unit, "", raw_hex])
+    def write_reading(self, when: datetime, value_text: str, unit: str, raw_hex: str,
+                      fix: GpsFix | None = None) -> None:
+        """측정값 행 하나를 즉시 파일에 쓴다. fix는 이 값을 받은 순간의 GPS 값."""
+        self._write_row([*time_columns(when), value_text, unit, "", raw_hex, *self._gps(fix)])
         if is_lux_unit_name(unit):
             self.lux_rows += 1
         else:
@@ -165,18 +171,24 @@ class CsvRecorder(_CsvFile):
 
     def write_mark(self, when: datetime, memo: str) -> None:
         """지점을 누른 시각에 메모만 있는 행을 즉시 쓴다 (조도값·단위·원본 프레임은 빈칸)."""
-        self._write_row([*time_columns(when), "", "", memo, ""])
+        self._write_row([*time_columns(when), "", "", memo, "", *self._gps(None)])
         self.mark_rows += 1
+
+    def _gps(self, fix: GpsFix | None) -> list[str]:
+        return gps_columns(fix) if self.gps else []
 
 
 class PointRecorder(_CsvFile):
     """지점 CSV: 지점을 누른 순간에 확정한 값을 한 번에 한 행씩 적는다."""
 
-    def __init__(self, path: str | Path) -> None:
-        super().__init__(path, POINT_HEADER)
+    def __init__(self, path: str | Path, gps: bool = False) -> None:
+        super().__init__(path, POINT_HEADER + GPS_HEADER if gps else POINT_HEADER)
+        self.gps = gps
         self.rows = 0
 
-    def write_point(self, name: str, pressed: datetime, result: PointResult) -> None:
+    def write_point(self, name: str, pressed: datetime, result: PointResult,
+                    fix: GpsFix | None = None) -> None:
+        """fix는 확정한 조도 표본을 받은 순간의 GPS 값 (연속 CSV의 같은 행과 같은 값)."""
         s = result.sample
         self._write_row([
             name,
@@ -185,5 +197,6 @@ class PointRecorder(_CsvFile):
             s.text if s else "",
             s.unit if s else "",
             result.status,
+            *(gps_columns(fix) if self.gps else []),
         ])
         self.rows += 1

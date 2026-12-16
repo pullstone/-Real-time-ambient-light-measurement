@@ -5,3 +5,7 @@ PySide6-Essentials==6.12.1
 pyqtgraph==0.14.0
 pyserial==3.5
 numpy==2.5.5
+# GPS 문장 해석 (2026-12-16에 같은 환경에서 확인). 고른 이유는 README의 "GPS 해석 라이브러리".
+pyubx2==1.4.2
+pynmeagps==1.2.1
+pyrtcm==1.2.4

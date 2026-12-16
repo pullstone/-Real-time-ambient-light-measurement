@@ -1,4 +1,4 @@
-"""설정 화면: DTR/RTS, 제어선 조합 자동 시험, 자동 재연결, 기준 간격, 자동 기록, 저장 폴더."""
+"""설정 화면: GPS 포트, DTR/RTS, 제어선 조합 자동 시험, 자동 재연결, 기준 간격, 자동 기록, 저장 폴더."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from typing import Callable
 
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -20,12 +21,15 @@ from PySide6.QtWidgets import (
 )
 
 from ..settings import AppSettings
+from ..sources import list_ports
 from ..validity import (
     BASE_INTERVAL_MAX,
     BASE_INTERVAL_MIN,
     POINT_LIMIT_FACTOR,
     STALE_FACTOR,
 )
+
+GPS_BAUDRATES = [9600, 19200, 38400, 57600, 115200, 230400, 460800]
 
 # 제어선 시험을 실행하는 함수. 부모 창을 받아, 사용자가 고른 (DTR, RTS) 또는 None을 돌려준다.
 LineTest = Callable[[QDialog], "tuple[bool, bool] | None"]
@@ -38,15 +42,17 @@ class SettingsDialog(QDialog):
         parent=None,
         line_test: LineTest | None = None,
         line_test_note: str = "",
+        lux_port: str = "",
     ) -> None:
         super().__init__(parent)
         self._settings = settings
         self._line_test = line_test
+        self._lux_port = lux_port
         self.setWindowTitle("설정")
         self.setMinimumWidth(560)
 
         # 통신
-        serial_box = QGroupBox("통신")
+        serial_box = QGroupBox("조도계 통신")
         fixed = QLabel("9600 bps · 데이터 8비트 · 패리티 없음 · 스톱 1비트 · 흐름 제어 없음 (고정)")
         fixed.setWordWrap(True)
         self.dtr_check = QCheckBox("포트를 열 때 DTR 켜기")
@@ -78,6 +84,26 @@ class SettingsDialog(QDialog):
         serial_layout.addWidget(hint)
         serial_layout.addLayout(test_row)
         serial_layout.addWidget(self.reconnect_check)
+
+        # GPS
+        gps_box = QGroupBox("GPS 수신기")
+        self.gps_port_combo = QComboBox()
+        self.gps_port_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.gps_baud_combo = QComboBox()
+        for rate in sorted({*GPS_BAUDRATES, settings.gps_baudrate}):
+            self.gps_baud_combo.addItem(f"{rate:,} bps", rate)
+        gps_row = QHBoxLayout()
+        gps_row.addWidget(self.gps_port_combo, 1)
+        gps_row.addWidget(self.gps_baud_combo)
+        gps_form = QFormLayout()
+        gps_form.addRow("GPS 포트", gps_row)
+        self.gps_note = QLabel()
+        self.gps_note.setWordWrap(True)
+        gps_layout = QVBoxLayout(gps_box)
+        gps_layout.addLayout(gps_form)
+        gps_layout.addWidget(self.gps_note)
 
         # 판정 기준
         timing_box = QGroupBox("판정 기준")
@@ -115,7 +141,7 @@ class SettingsDialog(QDialog):
         record_layout.addLayout(form)
         record_layout.addWidget(folder_hint)
 
-        buttons = QDialogButtonBox(
+        self.buttons = buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("확인")
@@ -125,6 +151,7 @@ class SettingsDialog(QDialog):
 
         layout = QVBoxLayout(self)
         layout.addWidget(serial_box)
+        layout.addWidget(gps_box)
         layout.addWidget(timing_box)
         layout.addWidget(record_box)
         layout.addWidget(buttons)
@@ -136,6 +163,37 @@ class SettingsDialog(QDialog):
         self.interval_spin.setValue(settings.base_interval)
         self._update_interval_note()
         self.dir_edit.setText(settings.save_dir)
+        self._fill_gps_ports(settings.gps_port)
+        self.gps_baud_combo.setCurrentIndex(self.gps_baud_combo.findData(settings.gps_baudrate))
+        self.gps_port_combo.currentIndexChanged.connect(self._update_gps_note)
+        self._update_gps_note()
+
+    def _fill_gps_ports(self, current: str) -> None:
+        combo = self.gps_port_combo
+        combo.addItem("사용 안 함", "")
+        try:
+            ports = list_ports()
+        except Exception:
+            ports = []
+        for p in sorted(ports, key=lambda p: not p.is_ublox):  # u-blox 장치를 앞에 둔다
+            combo.addItem(p.label, p.device)
+        if current and combo.findData(current) < 0:
+            combo.addItem(f"{current} (지금 연결되어 있지 않음)", current)
+        combo.setCurrentIndex(max(0, combo.findData(current)))
+
+    def _update_gps_note(self, _index: int = 0) -> None:
+        port = self.gps_port_combo.currentData()
+        clash = bool(port) and port == self._lux_port
+        if clash:
+            self.gps_note.setStyleSheet("color: #dc3c3d; font-weight: bold;")
+            self.gps_note.setText(f"{port}은(는) 조도계 포트로 골라 둔 것입니다. 서로 다른 포트여야 합니다.")
+        else:
+            self.gps_note.setStyleSheet("color: #666666;")
+            self.gps_note.setText(
+                "◆ u-blox 표시가 GPS 수신기입니다. u-center와 동시에 쓸 수 없습니다. "
+                "속도는 RS-232로 연결할 때만 맞춥니다(기본 38,400 bps)."
+            )
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(not clash)
 
     def _update_interval_note(self, _value: float = 0.0) -> None:
         t = self.interval_spin.value()
@@ -166,6 +224,8 @@ class SettingsDialog(QDialog):
         s.auto_reconnect = self.reconnect_check.isChecked()
         s.auto_record = self.auto_record_check.isChecked()
         s.base_interval = self.interval_spin.value()
+        s.gps_port = self.gps_port_combo.currentData() or ""
+        s.gps_baudrate = int(self.gps_baud_combo.currentData())
         folder = self.dir_edit.text().strip()
         if folder:
             s.save_dir = folder
